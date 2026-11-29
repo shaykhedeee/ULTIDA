@@ -69,6 +69,7 @@ export const PipelineFileItemSchema = z.object({
   familyId: z.string().uuid().optional(),
   parentId: z.string().max(120).optional(),
   sequence: z.number().int().positive().optional(),
+  roundId: z.string().uuid().optional(),
   round: z.string().trim().min(1).max(80).optional(),
   nextAction: z.string().trim().min(1).max(400).optional(),
   nextActionHistory: z.array(z.object({
@@ -108,11 +109,23 @@ function deterministicFamilyId(id: string) {
 export type PipelineTask = z.infer<typeof PipelineTaskSchema>;
 export type PipelineFileItem = z.infer<typeof PipelineFileItemSchema>;
 
+function reviewRounds(files: PipelineFileItem[]) {
+  const rounds = new Map<string, { id: string; name: string; fileIds: string[] }>();
+  for (const file of files) {
+    if (!file.roundId || !file.round) continue;
+    const round = rounds.get(file.roundId) ?? { id: file.roundId, name: file.round, fileIds: [] };
+    round.fileIds.push(file.id);
+    rounds.set(round.id, round);
+  }
+  return [...rounds.values()];
+}
+
 export type ProjectPipelineDocument = {
   version: number;
   updatedAt: string;
   tasks: PipelineTask[];
   files: PipelineFileItem[];
+  rounds: ReturnType<typeof reviewRounds>;
 };
 
 const SaveProjectPipelineSchema = z.object({
@@ -286,11 +299,13 @@ export function normalizePipelineDocument(
     ? parsedTasks
     : buildDefaultPipelineTasks(projectId, projectName, assignedDesigner, spaces);
 
+  const files = parsedFiles.map(file => ({ ...file, familyId: file.familyId ?? deterministicFamilyId(file.id),
+    roundId: file.round ? file.roundId ?? deterministicFamilyId(JSON.stringify([projectId, file.id, 'round'])) : undefined }));
   return {
     version,
     updatedAt,
     tasks,
-    files: parsedFiles.map(file => ({ ...file, familyId: file.familyId ?? deterministicFamilyId(file.id) })),
+    files, rounds: reviewRounds(files),
   };
 }
 
@@ -535,6 +550,13 @@ export function registerPipelineRoutes(
       if (file.parentId && (!parent || parent.roomId !== file.roomId || parent.category !== file.category)) {
         return response.status(422).json({ success: false, message: 'Choose a previous version from the same room and file category.' });
       }
+      if (file.roundId) {
+        const round = existingPipeline.rounds.find(item => item.id === file.roundId);
+        if (!round) return response.status(422).json({ success: false, message: 'Choose a saved review round in this project.' });
+        file.round = round.name;
+      } else if (file.round) {
+        file.roundId = deterministicFamilyId(JSON.stringify([projectId, file.id, 'round']));
+      }
       if (file.round && (!file.notes.trim() || !file.nextAction || !file.assetId || !file.roomId)) {
         return response.status(422).json({ success: false, message: 'A revision round needs a room, an uploaded file, a change summary and a next action.' });
       }
@@ -598,7 +620,7 @@ export function registerPipelineRoutes(
       version: nextVersion,
       updatedAt: now,
       tasks: parsed.data.tasks.map((t) => ({ ...t, projectId })),
-      files,
+      files, rounds: reviewRounds(files),
     };
 
     const nextDeliveryRecords = {

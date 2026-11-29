@@ -224,6 +224,14 @@ test('two editors retain the approved file and cannot overwrite a competing room
   const attached = await write('editor-two', { expectedVersion: 2, tasks: [],
     files: [...next.body.pipeline.files, { ...generatedRevision, roomId: 'db-bedroom' }] });
   assert.equal(attached.status, 200);
+  const round = next.body.pipeline.rounds[0];
+  const extra = { ...generatedRevision, roomId: 'db-bedroom', id: 'other-drawing', assetId: 'another-upload', roundId: round.id };
+  const grouped = await write('editor-two', { expectedVersion: 3, tasks: [], files: [...attached.body.pipeline.files, extra] });
+  assert.equal(grouped.status, 200);
+  const meeting = grouped.body.pipeline.rounds.find((item: { id: string }) => item.id === round.id);
+  assert.deepEqual(meeting.fileIds, [revision.id, extra.id]);
+  assert.equal(meeting.name, 'R02');
+  assert.equal(grouped.body.pipeline.rounds.length, 2);
   assert.deepEqual(attached.body.pipeline.files[2].renderSource, {
     artifactId: 'artifact', jobId: 'job', sceneVersionId: 'scene', cameraId: 'saved-camera',
   });

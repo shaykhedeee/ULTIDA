@@ -89,6 +89,7 @@ export type PipelineFileItem = {
   familyId?: string;
   parentId?: string;
   sequence?: number;
+  roundId?: string;
   round?: string;
   nextAction?: string;
   nextActionHistory?: Array<{ action: string; changedAt: string; authorId?: string }>;
@@ -119,6 +120,7 @@ type RoomSummary = {
 };
 
 export type ProjectPipeline = {
+  rounds?: Array<{ id: string; name: string; fileIds: string[] }>;
   version: number;
   updatedAt: string;
   tasks: PipelineTask[];
@@ -214,6 +216,7 @@ export function PipelineWorkspace() {
   const [fileNotes, setFileNotes] = useState('');
   const [existingAssetId, setExistingAssetId] = useState('');
   const [fileParentId, setFileParentId] = useState('');
+  const [fileRoundId, setFileRoundId] = useState('');
   const [fileRound, setFileRound] = useState('');
   const [fileNextAction, setFileNextAction] = useState('');
   const [uploadingFile, setUploadingFile] = useState<File | null>(null);
@@ -257,6 +260,7 @@ export function PipelineWorkspace() {
     setExistingAssetId(field('assetId'));
     setFileParentId(field('parentId'));
     setFileRound(field('round'));
+    setFileRoundId(field('roundId'));
     setFileNextAction(field('nextAction'));
     setDraftFileName(field('fileName'));
     setUploadingFile(null);
@@ -273,14 +277,14 @@ export function PipelineWorkspace() {
       localStorage.setItem(draftKey, JSON.stringify({
         source: fileSourceType, title: fileTitle, category: fileCategory, revision: fileRevision, roomId: fileRoomId,
         url: fileExternalUrl, owner: fileOwner, notes: fileNotes, assetId: existingAssetId, parentId: fileParentId,
-        round: fileRound, nextAction: fileNextAction, fileName: draftFileName,
+        round: fileRound, roundId: fileRoundId, nextAction: fileNextAction, fileName: draftFileName,
         roomFilter: selectedRoomId, stageFilter: selectedStageFilter, statusFilter: selectedStatusFilter,
       }));
     } catch {
       // Leave the draft in memory if storage is unavailable.
     }
   }, [draftKey, hydratedDraftKey, fileSourceType, fileTitle, fileCategory, fileRevision, fileRoomId, fileExternalUrl,
-    fileOwner, fileNotes, existingAssetId, fileParentId, fileRound, fileNextAction, draftFileName, selectedRoomId,
+    fileOwner, fileNotes, existingAssetId, fileParentId, fileRound, fileRoundId, fileNextAction, draftFileName, selectedRoomId,
     selectedStageFilter, selectedStatusFilter]);
 
   async function getAuthHeaders(): Promise<Record<string, string>> {
@@ -730,6 +734,7 @@ export function PipelineWorkspace() {
       id: uploadedAssetId ?? crypto.randomUUID(),
       familyId: crypto.randomUUID(),
       parentId: fileParentId || undefined,
+      roundId: fileRoundId || undefined,
       round: fileRound.trim() || undefined,
       nextAction: fileNextAction.trim() || undefined,
       originalName: fileSourceType === 'uploaded_file' ? uploadingFile?.name ?? activeProject.assets?.find(asset => asset.id === existingAssetId)?.name ?? draftFileName : undefined,
@@ -768,6 +773,7 @@ export function PipelineWorkspace() {
     if (!saved) return;
     setFileParentId('');
     setFileRound('');
+    setFileRoundId('');
     setFileNextAction('');
     setExistingAssetId('');
     setDraftFileName('');
@@ -884,6 +890,17 @@ export function PipelineWorkspace() {
         <button type="button" onClick={() => setSelectedStageFilter('all')}>All tasks</button>
       </nav>}
 
+      {routeProjectId && activeProject && Boolean(activeProject.pipeline.rounds?.length) &&
+        <details>
+          <summary>Review rounds</summary>
+          {activeProject.pipeline.rounds?.map(round => <section key={round.id}>
+            <h3>{round.name}</h3>
+            <ul>{activeProject.pipeline.files.filter(file => file.roundId === round.id).map(file =>
+              <li key={file.id}>{file.roomName} / {file.title} · {file.revision} · {file.notes}
+                {file.nextAction && <span> · Next action: {file.nextAction}</span>}
+              </li>)}</ul>
+          </section>)}
+        </details>}
       {feedback && (
         <div
           role="status"
@@ -1479,7 +1496,20 @@ export function PipelineWorkspace() {
                 </option>)}
               </select>
             </label>
-            <label>Revision round <input value={fileRound} onChange={event => setFileRound(event.target.value)} maxLength={80} placeholder="R02" /></label>
+            <label>Review meeting
+              <select value={fileRoundId} onChange={event => {
+                const round = activeProject?.pipeline.rounds?.find(item => item.id === event.target.value);
+                setFileRoundId(round?.id ?? '');
+                setFileRound(round?.name ?? '');
+              }}>
+                <option value="">New round</option>
+                {activeProject?.pipeline.rounds?.map(round => {
+                  const first = activeProject.pipeline.files.find(file => file.id === round.fileIds[0]);
+                  return <option key={round.id} value={round.id}>{round.name} · {first?.roomName} / {first?.title} · {round.fileIds.length} files</option>;
+                })}
+              </select>
+            </label>
+            <label>Revision round <input readOnly={Boolean(fileRoundId)} value={fileRound} onChange={event => setFileRound(event.target.value)} maxLength={80} placeholder="R02" /></label>
             <label>Next action <input value={fileNextAction} onChange={event => setFileNextAction(event.target.value)} maxLength={400} /></label>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <strong style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
