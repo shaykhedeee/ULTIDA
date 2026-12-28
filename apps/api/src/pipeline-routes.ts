@@ -94,6 +94,12 @@ export const PipelineFileItemSchema = z.object({
   owner: z.string().min(1).max(140),
   notes: z.string().max(1000).default(''),
   approvalStatus: z.enum(['Draft', 'Pending Review', 'Approved', 'Superseded']).default('Draft'),
+  reviewHistory: z.array(z.object({
+    status: z.enum(['Draft', 'Pending Review', 'Approved', 'Superseded']),
+    actorId: z.string().nullable(),
+    at: z.string().nullable(),
+    notes: z.string().max(600),
+  })).optional(),
   approvedBy: z.string().max(140).nullable().optional(),
   approvedAt: z.string().max(40).nullable().optional(),
   decisionNotes: z.string().max(600).default(''),
@@ -540,9 +546,18 @@ export function registerPipelineRoutes(
           ...(prior.nextActionHistory ?? (prior.nextAction ? [{ action: prior.nextAction, changedAt: prior.createdAt, authorId: prior.authorId }] : [])),
           { action: nextAction, changedAt, authorId },
         ] : prior.nextActionHistory;
+        const approved = file.approvalStatus === 'Approved';
+        const wasApproved = prior.approvalStatus === 'Approved';
+        const reviewHistory = prior.reviewHistory ?? (prior.approvedAt || prior.approvedBy ? [{
+          status: 'Approved' as const, actorId: prior.approvedBy ?? null, at: prior.approvedAt ?? null,
+          notes: wasApproved ? prior.decisionNotes : '',
+        }] : []);
         files.push({ ...prior, approvalStatus: file.approvalStatus, decisionNotes: file.decisionNotes,
-          approvedBy: file.approvalStatus === 'Approved' ? prior.approvedBy ?? authorId : prior.approvedBy,
-          approvedAt: file.approvalStatus === 'Approved' ? prior.approvedAt ?? changedAt : prior.approvedAt,
+          approvedBy: approved ? (wasApproved ? prior.approvedBy : authorId) : null,
+          approvedAt: approved ? (wasApproved ? prior.approvedAt : changedAt) : null,
+          reviewHistory: reviewChanged ? [...reviewHistory, {
+            status: file.approvalStatus, actorId: authorId, at: changedAt, notes: file.decisionNotes,
+          }] : reviewHistory,
           nextAction, nextActionHistory, updatedAt: actionChanged || reviewChanged ? changedAt : prior.updatedAt });
         continue;
       }
@@ -609,7 +624,7 @@ export function registerPipelineRoutes(
       const familyId = parent?.familyId ?? deterministicFamilyId(file.id);
       const family = [...existingPipeline.files, ...files].filter(item => item.familyId === familyId);
       const sequence = Math.max(0, ...family.map(item => item.sequence ?? 1)) + 1;
-      files.push({ ...file, projectId, familyId, sequence, approvalStatus: 'Draft', approvedAt: null, approvedBy: null,
+      files.push({ ...file, projectId, familyId, sequence, reviewHistory: [], approvalStatus: 'Draft', approvedAt: null, approvedBy: null,
         nextActionHistory: file.nextAction ? [{ action: file.nextAction, changedAt, authorId }] : undefined,
         authorId, createdAt: changedAt, updatedAt: changedAt });
     }

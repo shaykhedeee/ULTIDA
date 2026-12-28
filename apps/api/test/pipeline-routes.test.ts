@@ -235,4 +235,22 @@ test('two editors retain the approved file and cannot overwrite a competing room
   assert.deepEqual(attached.body.pipeline.files[2].renderSource, {
     artifactId: 'artifact', jobId: 'job', sceneVersionId: 'scene', cameraId: 'saved-camera',
   });
+  const setApproval = (snapshot: typeof grouped, editor: string, approvalStatus: string) => write(editor, {
+    expectedVersion: snapshot.body.pipeline.version,
+    tasks: snapshot.body.pipeline.tasks,
+    files: snapshot.body.pipeline.files.map((file: { id: string }) => file.id === original.id
+      ? { ...file, approvalStatus, approvedBy: 'client-supplied', reviewHistory: [] }
+      : file),
+  });
+  const reopened = await setApproval(grouped, 'editor-one', 'Draft');
+  assert.equal(reopened.status, 200);
+  assert.equal(reopened.body.pipeline.files[0].approvedBy, null);
+  assert.equal(reopened.body.pipeline.files[0].approvedAt, null);
+  const approved = await setApproval(reopened, 'editor-two', 'Approved');
+  assert.equal(approved.status, 200);
+  const savedApproval = approved.body.pipeline.files[0];
+  assert.equal(savedApproval.approvedBy, 'editor-two');
+  assert.deepEqual(savedApproval.reviewHistory.slice(-2).map(({ status, actorId }: { status: string; actorId: string }) =>
+    [status, actorId]), [['Draft', 'editor-one'], ['Approved', 'editor-two']]);
+
 });

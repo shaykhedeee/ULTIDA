@@ -613,7 +613,7 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       const remoteValidated = (payload?.modules ?? []).filter((item: any) => ['validated', 'approved'].includes(item.status));
       const mergedById = new Map<string, any>();
       for (const localItem of cachedLocal) {
-        if (localItem?.id) mergedById.set(String(localItem.id), localItem);
+        if (String(localItem?.id).startsWith('local-mod-')) mergedById.set(String(localItem.id), localItem);
       }
       for (const remoteItem of remoteValidated) {
         if (remoteItem?.id) mergedById.set(String(remoteItem.id), remoteItem);

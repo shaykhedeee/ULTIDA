@@ -103,6 +103,7 @@ export type PipelineFileItem = {
   mimeType?: string | null;
   owner: string;
   notes: string;
+  reviewHistory?: Array<{ status: string; actorId: string | null; at: string | null; notes: string }>;
   approvalStatus: 'Draft' | 'Pending Review' | 'Approved' | 'Superseded';
   approvedBy?: string | null;
   approvedAt?: string | null;
@@ -800,7 +801,7 @@ export function PipelineWorkspace() {
         decisionNotes:
           nextStatus === 'Approved'
             ? `Explicitly approved ${item.revision} on ${now.slice(0, 10)}.`
-            : item.decisionNotes,
+            : '',
         updatedAt: now,
       };
     });
@@ -1758,6 +1759,13 @@ export function PipelineWorkspace() {
                     {file.notes && (
                       <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary, #4b5563)' }}>{file.notes}</p>
                     )}
+                    {Boolean(file.reviewHistory?.length) && <details>
+                      <summary>Review history</summary>
+                      <ol>{file.reviewHistory?.map((event, index) => <li key={index}>
+                        {event.status} · {event.at?.slice(0, 10) ?? 'Date unknown'} · {event.actorId ?? 'Reviewer unknown'}
+                        {event.notes && <p>{event.notes}</p>}
+                      </li>)}</ol>
+                    </details>}
                     {file.renderSource && <details>
                       <summary>Render source</summary>
                       <dl><dt>Scene revision</dt><dd>{file.renderSource.sceneVersionId}</dd>
@@ -1769,7 +1777,7 @@ export function PipelineWorkspace() {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: 'var(--text-secondary, #6b7280)', paddingTop: 4, borderTop: '1px solid #f3f4f6' }}>
                       <span>
                         Owner: <strong>{file.owner}</strong> • Saved {file.updatedAt.slice(0, 10)}
-                        {file.approvedBy ? ` • Approved by ${file.approvedBy}` : ''}
+                        {file.approvalStatus === 'Approved' && file.approvedBy ? ` • Approved by ${file.approvedBy}` : ''}
                       </span>
                       {openHref ? (
                         <a
