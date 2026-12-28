@@ -547,7 +547,7 @@ app.put('/api/projects/:projectId/plan-analysis/draft', requireProjectUser, asyn
   const status = body.status ?? legacyDraft.status;
   if (typeof analysisUuid !== 'string') return response.status(400).json({ success: false, code: 'MISSING_ANALYSIS_UUID', message: 'analysisUuid is required.' });
   const client = getRequestSupabaseClient(request);
-  const { error } = await client
+  const { data, error } = await client
     .from('plan_analysis_drafts')
     .update({
       elements: elements as unknown as Record<string, unknown>[],
@@ -558,8 +558,9 @@ app.put('/api/projects/:projectId/plan-analysis/draft', requireProjectUser, asyn
       updated_at: new Date().toISOString(),
     })
     .eq('analysis_uuid', analysisUuid)
-    .eq('project_id', authReq.ultidaUser!.projectId);
+    .eq('project_id', authReq.ultidaUser!.projectId).select('analysis_uuid').maybeSingle();
   if (error) return response.status(502).json({ success: false, code: 'PLAN_DRAFT_UPDATE_FAILED', message: error.message });
+  if (!data) return response.status(404).json({ success: false, code: 'PLAN_DRAFT_NOT_FOUND', message: 'The review draft could not be found for this analysis.' });
   return response.json({ success: true });
 });
 

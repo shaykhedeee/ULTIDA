@@ -690,11 +690,12 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
     if (!accessToken) return;
     const apiBase = getApiBase();
     // Persist the editable review draft produced by the real pipeline.
-    await fetch(`${apiBase}/projects/${projectId}/plan-analysis/draft`, {
+    const response = await fetch(`${apiBase}/projects/${projectId}/plan-analysis/draft`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-      body: JSON.stringify({ draft, analysisUuid: analysisDraftId })
+      body: JSON.stringify({ draft, analysisUuid: analysisDraftId, status: 'draft' })
     }).catch(() => null);
+    if (!response?.ok) setPlanStatus('Plan edits could not be saved. They remain in the open editor.');
   }, [projectId, analysisJobId, analysisDraftId, localDemoMode, planResumeKey, sourceAssetId]);
 
   useEffect(() => {
@@ -776,7 +777,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
       if (cancelled || selection !== planSelection.current || !response.ok || !payload?.draft || uploadedPlanRef.current?.projectId === projectId) return;
       const d = payload.draft;
       if (Array.isArray(d.elements) && d.elements.length) {
-        if (d.scale || d.issues?.some((issue: any) => typeof issue.question === 'string')) {
+        if (d.status === 'draft' || d.scale || d.issues?.some((issue: any) => typeof issue.question === 'string')) {
           setRecoveredPlanDraft(d);
         } else {
           setPlanProposals(d.elements);
@@ -891,7 +892,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
             }).catch(() => null);
             const saved = draftResponse?.ok ? (await draftResponse.json().catch(() => null))?.draft : null;
             if (stopped) return;
-            if (saved?.scale || saved?.issues?.some((issue: any) => typeof issue.question === 'string')) {
+            if (saved?.status === 'draft' || saved?.scale || saved?.issues?.some((issue: any) => typeof issue.question === 'string')) {
               setRecoveredPlanDraft(saved);
             } else {
               setRecoveredPlanDraft(null);
