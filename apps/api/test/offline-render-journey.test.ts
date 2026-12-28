@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import sharp from 'sharp';
-import { createVisualJob, listProjectRenders } from '../src/visual-jobs.js';
+import { createVisualJob, exportSavedRenderPrompt, listProjectRenders } from '../src/visual-jobs.js';
 
 test('measured kitchen uses a saved camera and reloads the stored offline render from its gallery', async () => {
   const scene = JSON.parse(readFileSync(new URL('../../../packages/scene-core/fixtures/kitchen.scene.v1.json', import.meta.url), 'utf8'));
@@ -76,6 +76,19 @@ test('measured kitchen uses a saved camera and reloads the stored offline render
       image: { encoding: 'base64', mimeType: 'image/png', data } };
   } };
   const request = { projectId, sceneVersionId: 'scene-1', roomId: room.id, cameraId: 'saved-camera', operation: 'render', style: 'neutral', quality: 'review' };
+  scene.materials.push({ id: 'oak', name: 'Natural Oak', code: 'OAK-42' });
+  scene.modules[0].materialSlots = { shutter: 'oak' };
+  const prompt = await exportSavedRenderPrompt(client as never, request as never);
+  assert.equal(prompt.cameraId, 'saved-camera');
+  assert.match(prompt.prompt, /door door: wall wall-kitchen, offset 2100mm/);
+  assert.match(prompt.prompt, /600 x 600 x 850 mm/);
+  assert.match(prompt.prompt, /shutter: Natural Oak \(OAK-42\)/);
+  assert.equal(rows.jobs, undefined);
+  assert.equal(objects.size, 0);
+  assert.equal(providerCalls, 0);
+  rows.scene_versions[0].status = 'stale';
+  await assert.rejects(exportSavedRenderPrompt(client as never, request as never), /scene context|scene changed|active draft/i);
+  rows.scene_versions[0].status = 'approved';
   const invalidCamera = await createVisualJob({}, gateway as never, { ...request, cameraId: 'missing' } as never, 'designer', client as never);
   assert.equal(invalidCamera.status, 'failed');
   assert.equal(invalidCamera.code, 'RENDER_CAMERA_NOT_IN_SCENE', JSON.stringify(invalidCamera));

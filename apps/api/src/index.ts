@@ -39,7 +39,7 @@ import { CanonicalPlanModelSchema, parsePlanIntake } from '@ultida/plan-core';
 import { validateGeometry } from '@ultida/geometry-core';
 import { analyzePlanWithProvider, isPlanVisionProviderConfigured } from './plan-analyzer.js';
 import { AURA_TOOLS, listAuraTools, planAuraMessage, createAuraAuditEvent, validateAuraAuditEvent, validateAuraAuditTransition, type AuraAuditEvent } from '@ultida/aura-tools';
-import { createVisualJob, getVisualJob, listProjectRenders, reviewVisualJob } from './visual-jobs.js';
+import { exportSavedRenderPrompt, createVisualJob, getVisualJob, listProjectRenders, reviewVisualJob } from './visual-jobs.js';
 import { createPlanAnalysisJob, dispatchPlanAnalysisJob, getPlanAnalysisJob, processPlanAnalysisJob, processPlanAnalysisJobs } from './plan-jobs.js';
 import { buildDrawingProjection, buildProductionSnapshot, calculateEdgeBandingSummary, exportSceneToDxf, exportPlanDraftToDxf, generateDrawingPackageSvg, generateProductionLabelsSvg, generateProductionNestingSvg, generateProductionWorkbookXlsx, generateDrawingCutlistWorkbookXlsx, generateProjectBOQ, generateWallElevationSvg, generateProjectionPdf, generateProductionDossierPdf, generateSketchUpRubyScript, analyze2DDrawingsToCutlist, DrawingCutlistInputSchema, nestPanels2D, optimizeMultiSheetNesting, generateCncPanelDxf, PdfWriter, type ProductionDossierSpecV1, type DrawingCutlistInput } from '@ultida/drawing-core';
 import { migrateScene } from '@ultida/scene-core';
@@ -1305,6 +1305,33 @@ app.get('/api/projects/:projectId/renders/:renderId', requireProjectUser, async 
   const result = await getVisualJob(process.env, gateway, String(request.params.renderId), String(request.params.projectId), getRequestSupabaseClient(request));
   if (result.status === 'not_found') return response.status(404).json({ success: false, code: 'RENDER_NOT_FOUND', message: 'Render job was not found.' });
   return response.json({ success: true, result });
+});
+
+app.get('/api/projects/:projectId/render-prompt', requireProjectUser, async (request, response) => {
+  const sceneVersionId = request.query.sceneVersionId;
+  const parsed = VisualProposalRequestSchema.safeParse({
+    projectId: request.params.projectId,
+    sceneVersionId,
+    roomId: request.query.roomId,
+    style: request.query.style || 'Warm contemporary Indian',
+    quality: 'review',
+    structuredPrompt: 'Compile from the saved scene.',
+    cameraId: request.query.cameraId,
+    operation: 'generate',
+    sourceAssets: [`scene:${sceneVersionId}`],
+    referenceAssets: [],
+    masks: [],
+  });
+  if (!parsed.success) {
+    return response.status(400).json({ success: false, message: 'Select a saved scene and room to build a render prompt.' });
+  }
+  try {
+    const result = await exportSavedRenderPrompt(getRequestSupabaseClient(request), parsed.data);
+    return response.set('Cache-Control', 'private, no-store').json({ success: true, ...result });
+  } catch (error) {
+    return response.status(422).json({ success: false,
+      message: error instanceof Error ? error.message : 'The render prompt could not be built.' });
+  }
 });
 
 app.post('/api/projects/:projectId/renders', requireProjectUser, async (request, response) => {

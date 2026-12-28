@@ -1249,6 +1249,34 @@ export function DesignFlowWorkspace({ stage, focus = 'all', projectId, planAppro
     await handleOneClickCompileAndApprove();
   }
 
+  const promptSceneId = compiledSceneId ?? sceneVersionId;
+  const promptScope = JSON.stringify([projectId, promptSceneId, spaceId, style]);
+  const [renderPrompt, setRenderPrompt] = useState<{ scope: string; text: string } | null>(null);
+  const [promptStatus, setPromptStatus] = useState('');
+  const [promptBusy, setPromptBusy] = useState(false);
+  const visiblePrompt = renderPrompt?.scope === promptScope ? renderPrompt.text : '';
+
+  async function buildRenderPrompt() {
+    if (!projectId || !promptSceneId || !spaceId || promptBusy) return;
+    setPromptBusy(true);
+    setPromptStatus('');
+    try {
+      const query = new URLSearchParams({ sceneVersionId: promptSceneId, roomId: spaceId, style });
+      const response = await fetch(`${apiBase}/projects/${encodeURIComponent(projectId)}/render-prompt?${query}`, {
+        headers: await authenticatedHeaders(),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || typeof data?.prompt !== 'string') {
+        throw new Error(data?.message || 'The render prompt could not be built.');
+      }
+      setRenderPrompt({ scope: promptScope, text: data.prompt });
+    } catch (error) {
+      setPromptStatus(error instanceof Error ? error.message : 'The render prompt could not be built.');
+    } finally {
+      setPromptBusy(false);
+    }
+  }
+
   async function createVisual(operation: 'generate' | 'material-swap' = 'generate', materialName?: string, sceneVersionOverride?: string, sceneIsApproved = sceneApproved, materialTarget?: { materialId: string; semanticSlot: string }) {
     const renderSceneVersionId = sceneVersionOverride ?? compiledSceneId ?? sceneVersionId;
     if (!renderSceneVersionId && !projectId) { setVisualState('Select a project and load the scene first.'); return; }
@@ -1614,6 +1642,25 @@ export function DesignFlowWorkspace({ stage, focus = 'all', projectId, planAppro
                   {visualBusy ? <RefreshCw className="spin" size={16} /> : <Wand2 size={16} />} {visualBusy ? 'Processing...' : '✨ Generate AI Render'}
                 </Button>
               </div>
+              <details className="render-provenance">
+                <summary>Render with another image tool</summary>
+                <p>Build a prompt from this room’s saved geometry, finishes and studio references. Attach the saved view alongside it.</p>
+                <Button variant="outline" onClick={() => void buildRenderPrompt()} disabled={!promptSceneId || !spaceId || promptBusy}>
+                  {promptBusy ? 'Building prompt…' : 'Build render prompt'}
+                </Button>
+                {visiblePrompt && <div>
+                  <textarea aria-label="Render prompt" value={visiblePrompt} readOnly rows={10} style={{ width: '100%' }} />
+                  <Button variant="outline" onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(visiblePrompt);
+                      setPromptStatus('Render prompt copied.');
+                    } catch {
+                      setPromptStatus('Select the prompt text to copy it.');
+                    }
+                  }}>Copy prompt</Button>
+                </div>}
+                {promptStatus && <p role="status">{promptStatus}</p>}
+              </details>
               {latest && (
                 <div className="render-provenance">
                   <small>PROVENANCE</small>

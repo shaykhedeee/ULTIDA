@@ -815,6 +815,10 @@ export function PlanReviewWorkspace({
     }
 
     const proposedElements: PlanElement[] = [];
+    let roomsWithExistingPlacements = 0;
+    const placements = elements.filter(element => element.kind === 'fixture' && element.status !== 'rejected'
+      && (!element.id.startsWith('prop-') || element.status === 'accepted'));
+
 
     verifiedRooms.forEach((room) => {
       const g = room.geometry;
@@ -830,6 +834,19 @@ export function PlanReviewWorkspace({
       const maxX = Math.max(...poly.map((p) => p.x));
       const minY = Math.min(...poly.map((p) => p.y));
       const maxY = Math.max(...poly.map((p) => p.y));
+      const hasPlacement = placements.some(({ geometry }) => {
+        const points = geometry.polygon ?? (typeof geometry.x === 'number' && typeof geometry.y === 'number'
+          ? [{ x: geometry.x, y: geometry.y }, { x: geometry.x + (geometry.width ?? 0), y: geometry.y + (geometry.height ?? 0) }]
+          : []);
+        return points.length > 0 && Math.min(...points.map(point => point.x)) <= maxX
+          && Math.max(...points.map(point => point.x)) >= minX
+          && Math.min(...points.map(point => point.y)) <= maxY
+          && Math.max(...points.map(point => point.y)) >= minY;
+      });
+      if (hasPlacement) {
+        roomsWithExistingPlacements += 1;
+        return;
+      }
       const w = maxX - minX;
       const h = maxY - minY;
 
@@ -923,12 +940,14 @@ export function PlanReviewWorkspace({
       }
     });
 
-    if (proposedElements.length > 0) {
+    if (proposedElements.length > 0 || roomsWithExistingPlacements > 0) {
       commitElements((prev) => {
-        const existingWithoutOldProps = prev.filter((e) => !e.id.startsWith('prop-'));
+        const existingWithoutOldProps = prev.filter(e => !e.id.startsWith('prop-') || e.status === 'accepted');
         return [...existingWithoutOldProps, ...proposedElements];
       });
-      setContinuationHint(`✨ Mode 3 Propose: Generated ${proposedElements.length} provisional spatial layout proposals.`);
+      setContinuationHint(proposedElements.length
+        ? `Added ${proposedElements.length} layout suggestions. Existing placements were kept.`
+        : 'Kept the existing placements. Review them before planning changes in these rooms.');
     } else {
       setContinuationHint('Mode 3 Propose: Assign room types (Bedroom, Kitchen, Living) to generate tailored spatial layout proposals.');
     }
