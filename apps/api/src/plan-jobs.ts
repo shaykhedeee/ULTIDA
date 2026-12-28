@@ -16,7 +16,7 @@ import { createLocalOcrWorker, hasLocalOcrAssets } from './local-ocr.js';
 
 const execFileAsync = promisify(execFile);
 type Environment = Record<string, string | undefined>;
-type PlanJobRequest = { projectId: string; sourceAssetId: string; fileName: string; mimeType: string; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[]; idempotencyKey?: string };
+type PlanJobRequest = { projectId: string; sourceAssetId: string; fileName: string; mimeType: string; pageNumber?: number; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[]; idempotencyKey?: string };
 function normalizePlanAnalysisMode(value: unknown): 'offline' | 'assisted' { return value === 'offline' ? 'offline' : 'assisted'; }
 function analysisProvenance(analysisMode: 'offline' | 'assisted', provider: string | undefined) {
   if (analysisMode === 'offline' || provider === 'native-local') {
@@ -469,14 +469,20 @@ async function normalizeRasterForVision(environment: Environment, bytes: Uint8Ar
   }
 }
 
-async function rasterizePdf(bytes: Uint8Array) {
+async function rasterizePdf(bytes: Uint8Array, pageNumber: number) {
   const directory = await mkdtemp(join(tmpdir(), 'ultida-plan-'));
   const inputPath = join(directory, 'source.pdf'); const outputPrefix = join(directory, 'page');
   try {
-    try { return await rasterizePdfPage(bytes); } catch { /* Existing local decoders remain available as fallback. */ }
+    let pdfJsDetail: string;
+    try {
+      return await rasterizePdfPage(bytes, pageNumber);
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'PDF_PAGE_OUT_OF_RANGE') throw error;
+      pdfJsDetail = error instanceof Error ? error.message : String(error);
+    }
     await writeFile(inputPath, bytes);
     try {
-      await execFileAsync(process.env.PDFTOPPM_PATH || 'pdftoppm', ['-f', '1', '-singlefile', '-png', '-r', '180', inputPath, outputPrefix], { windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+      await execFileAsync(process.env.PDFTOPPM_PATH || 'pdftoppm', ['-f', String(pageNumber), '-l', String(pageNumber), '-singlefile', '-png', '-r', '180', inputPath, outputPrefix], { windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
       return await readFile(`${outputPrefix}.png`);
     } catch (popplerError) {
       // Vercel does not guarantee a Poppler binary. Sharp's bundled libvips can
@@ -485,14 +491,14 @@ async function rasterizePdf(bytes: Uint8Array) {
       // normalisation/vision path and prevents a missing OS executable from
       // leaving the designer with an apparently queued analysis.
       try {
-        return await sharp(Buffer.from(bytes), { density: 180, pages: 1, failOn: 'none' })
+        return await sharp(Buffer.from(bytes), { density: 180, page: pageNumber - 1, pages: 1, failOn: 'none' })
           .flatten({ background: '#ffffff' })
           .png({ compressionLevel: 9 })
           .toBuffer();
       } catch (sharpError) {
         const popplerDetail = popplerError instanceof Error ? popplerError.message : String(popplerError);
         const sharpDetail = sharpError instanceof Error ? sharpError.message : String(sharpError);
-        const error = new Error(`PDF_RASTERIZATION_UNAVAILABLE: the first page could not be rendered by Poppler or the built-in image decoder. Install Poppler (pdftoppm) on the API host, set PDFTOPPM_PATH, or upload page one as PNG/JPG. Poppler: ${popplerDetail}. Decoder: ${sharpDetail}`);
+        const error = new Error(`PDF_RASTERIZATION_UNAVAILABLE: sheet ${pageNumber} could not be rendered. Export that sheet as PNG and try again. PDF.js: ${pdfJsDetail}. Poppler: ${popplerDetail}. Decoder: ${sharpDetail}`);
         (error as Error & { code?: string }).code = 'PDF_RASTERIZATION_UNAVAILABLE';
         throw error;
       }
@@ -562,7 +568,7 @@ export async function createPlanAnalysisJob(environment: Environment, request: P
     kind: 'plan-analysis',
     status: 'queued',
     idempotency_key: idempotencyKey,
-    input: { sourceAssetId: request.sourceAssetId, fileName: request.fileName, mimeType: request.mimeType, storagePath: asset.data.storage_path, analysisMode: normalizePlanAnalysisMode(request.analysisMode), analysisGuides: Array.isArray(request.analysisGuides) ? request.analysisGuides.slice(0, 24) : [], callbackBase },
+    input: { sourceAssetId: request.sourceAssetId, pageNumber: request.pageNumber ?? 1, fileName: request.fileName, mimeType: request.mimeType, storagePath: asset.data.storage_path, analysisMode: normalizePlanAnalysisMode(request.analysisMode), analysisGuides: Array.isArray(request.analysisGuides) ? request.analysisGuides.slice(0, 24) : [], callbackBase },
     output: {}, request_id: requestId, queued_at: queuedAt,
     created_by: actorId
   }).select('id').single();
@@ -635,14 +641,14 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
     }, 25_000);
     try {
       await updateProgress('preparing', 'Preparing the uploaded source…');
-      const input = job.input as { sourceAssetId?: string; storagePath?: string; mimeType?: string; fileName?: string; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[] };
+      const input = job.input as { sourceAssetId?: string; storagePath?: string; mimeType?: string; fileName?: string; pageNumber?: number; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[] };
       if (!input.storagePath || !input.mimeType || !input.fileName) throw new Error('Plan analysis job has incomplete source metadata.');
       const downloaded = await client.storage.from('project-assets').download(input.storagePath);
       if (downloaded.error || !downloaded.data) throw new Error(downloaded.error?.message ?? 'The uploaded plan asset could not be downloaded.');
       const original = new Uint8Array(await downloaded.data.arrayBuffer());
       const detectedMimeType = input.mimeType === 'application/pdf' ? null : detectRasterMimeType(original);
       const sourceRasterMimeType = detectedMimeType ?? input.mimeType;
-      const rawRaster = input.mimeType === 'application/pdf' ? await rasterizePdf(original) : original;
+      const rawRaster = input.mimeType === 'application/pdf' ? await rasterizePdf(original, input.pageNumber ?? 1) : original;
       const normalized = await normalizeRasterForVision(environment, rawRaster, input.mimeType === 'application/pdf' ? 'image/png' : sourceRasterMimeType);
       const raster = normalized.bytes;
       const analysisMimeType = normalized.mimeType;
@@ -751,6 +757,7 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
         ...analysisProvenance(analysisMode, analysis.provider),
         sourceAssetId: input.sourceAssetId,
         sourceMimeType: input.mimeType,
+        sourcePageNumber: input.mimeType === 'application/pdf' ? input.pageNumber ?? 1 : undefined,
         analysisMimeType,
         normalizedSource: { widthPx: normalized.widthPx, heightPx: normalized.heightPx, maxDimensionPx: normalized.maxDimensionPx },
         ocrEvidence: { status: ocr.value.status, text: ocr.value.text, measurements: ocr.value.measurements },
@@ -773,7 +780,7 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
         source_mime_type: input.mimeType,
         input_sha256: analysis.source?.checksumSha256 ?? createHash('sha256').update(original).digest('hex'),
         preview_sha256: createHash('sha256').update(raster).digest('hex'),
-        request_payload: { brief: briefRes.data?.brief ?? null, analysisGuides: input.analysisGuides ?? [], analysisMode },
+        request_payload: { brief: briefRes.data?.brief ?? null, analysisGuides: input.analysisGuides ?? [], analysisMode, pageNumber: input.pageNumber ?? 1 },
         deterministic: { cvStatus, cvCandidate: cvTrace.value?.result ?? null, reconciled, ocrEvidence: { status: ocr.value.status, text: ocr.value.text, measurements: ocr.value.measurements } },
         response_validated: analysis,
         latency_ms: Math.max(0, Number(analysisMode === 'offline' ? cvTiming + ocrTiming : primaryRun?.latencyMs ?? 0)),

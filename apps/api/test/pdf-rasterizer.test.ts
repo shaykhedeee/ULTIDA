@@ -22,3 +22,18 @@ test('rasterizes real PDF wall geometry without Poppler and preserves page orien
 test('rejects malformed PDFs instead of inventing a plan', async () => {
   await assert.rejects(rasterizePdfPage(Buffer.from('not a PDF')));
 });
+
+test('renders the selected sheet in a multi-page PDF and rejects missing sheets', async () => {
+  const doc = new PDFDocument({ size: [400, 300], margin: 0 });
+  const chunks: Buffer[] = [];
+  doc.on('data', chunk => chunks.push(Buffer.from(chunk)));
+  const done = new Promise<void>((resolve, reject) => { doc.on('end', resolve); doc.on('error', reject); });
+  doc.addPage({ size: [300, 400], margin: 0 }).lineWidth(6).rect(30, 30, 240, 340).stroke();
+  doc.end();
+  await done;
+  const bytes = Buffer.concat(chunks);
+  const second = await sharp(await rasterizePdfPage(bytes, 2)).metadata();
+  assert.equal(second.width, 750);
+  assert.equal(second.height, 1000);
+  await assert.rejects(rasterizePdfPage(bytes, 3), { code: 'PDF_PAGE_OUT_OF_RANGE' });
+});

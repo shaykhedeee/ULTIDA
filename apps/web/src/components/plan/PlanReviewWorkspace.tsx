@@ -138,6 +138,11 @@ type CanvasTool =
   | 'merge_walls';
 
 type Props = {
+  pdfSheetCount?: number;
+  pdfSheet?: number | null;
+  onPdfSheetChange?: (sheet: number | null) => void;
+  awaitingSourcePreview?: boolean;
+  uploadingSource?: boolean;
   sourceAssetId?: string | null;
   fileName?: string;
   preview: string | null;
@@ -434,6 +439,11 @@ function cleanAndRectifyPlanGeometry(existingElements: PlanElement[], ceilingH =
 
 // ─── Main Component ───────────────────────────────────────────────
 export function PlanReviewWorkspace({
+  pdfSheetCount = 0,
+  pdfSheet,
+  onPdfSheetChange,
+  awaitingSourcePreview = false,
+  uploadingSource = false,
   sourceAssetId,
   fileName,
   preview,
@@ -1765,8 +1775,17 @@ export function PlanReviewWorkspace({
               <>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', border: '1px solid var(--line)', borderRadius: 7, background: 'var(--surface)', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
                   <Upload size={14} /> Upload Plan File
-                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif" onChange={onFile} style={{ display: 'none' }} />
+                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif" onChange={onFile} disabled={uploadingSource} style={{ display: 'none' }} />
                 </label>
+                {pdfSheetCount > 1 && <label>
+                  PDF sheet
+                  <select value={pdfSheet ?? ''} disabled={uploadingSource || analysisInFlight || Boolean(sourceAssetId)}
+                    onChange={event => onPdfSheetChange?.(event.target.value ? Number(event.target.value) : null)}>
+                    <option value="">Choose a sheet</option>
+                    {Array.from({ length: pdfSheetCount }, (_, index) =>
+                      <option key={index + 1} value={index + 1}>Sheet {index + 1} of {pdfSheetCount}</option>)}
+                  </select>
+                </label>}
                 {onAnalysisModeChange && <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--text-secondary)' }}>
                   Analysis
                   <select aria-label="Floor plan analysis mode" value={analysisMode} onChange={(event) => onAnalysisModeChange(event.target.value === 'assisted' ? 'assisted' : 'offline')} style={{ minHeight: 32, border: '1px solid var(--line)', borderRadius: 7, background: 'var(--surface)', color: 'var(--text-primary)', padding: '4px 8px' }}>
@@ -1777,7 +1796,7 @@ export function PlanReviewWorkspace({
                 <button
                   type="button"
                   onClick={handleAiAutoExtractAll}
-                  disabled={!fileName || analysisInFlight}
+                  disabled={!fileName || analysisInFlight || awaitingSourcePreview || uploadingSource}
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -1821,7 +1840,7 @@ export function PlanReviewWorkspace({
                   <button
                     type="button"
                     onClick={onStartManualReview}
-                    disabled={!fileName || analysisInFlight}
+                    disabled={!fileName || analysisInFlight || awaitingSourcePreview || uploadingSource}
                     title="Store this plan and continue with calibrated manual tracing. This does not claim AI-verified geometry."
                     style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', background: '#fff', color: 'var(--brown-mid)', border: '1px solid var(--line)', borderRadius: 7, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
                   >
@@ -2525,11 +2544,11 @@ export function PlanReviewWorkspace({
                 <div className="canvas-empty-card">
                   <div className="canvas-empty-badge">Phase 2 • Architectural Blueprint Canvas</div>
                   <h3>Floor Plan Intelligence & Verification</h3>
-                  <p>Upload your architectural PDF, PNG or CAD plan to auto-extract rooms and walls, or load a calibrated demo residential blueprint to explore immediately.</p>
+                  <p>A dimensioned PDF works best. Use a clear PNG or JPEG for scans. Choose the floor-plan sheet in a multi-page PDF before tracing.</p>
                   <div className="canvas-empty-actions">
                     <label className="canvas-upload-btn">
                       <Upload size={15} /> Upload Floor Plan File
-                      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif" onChange={onFile} style={{ display: 'none' }} />
+                      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif" onChange={onFile} disabled={uploadingSource} style={{ display: 'none' }} />
                     </label>
                     <button type="button" className="canvas-demo-btn" onClick={loadDemoFloorPlan}>
                       <Sparkles size={15} style={{ color: 'var(--gold)' }} /> Load Demo 2BHK Plan

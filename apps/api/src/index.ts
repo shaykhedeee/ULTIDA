@@ -494,16 +494,27 @@ app.post('/api/plan/analyze/:jobId/retry', requireProjectUser, async (request, r
   if (!client) return response.status(503).json({ success: false, code: 'PLAN_JOB_PERSISTENCE_UNAVAILABLE', message: 'Secure job processing is not configured on the server.' });
   const { data: job, error } = await client
     .from('jobs')
-    .select('id,status')
+    .select('id,status,attempts,max_attempts')
     .eq('id', request.params.jobId)
     .eq('project_id', projectId)
     .eq('kind', 'plan-analysis')
     .maybeSingle();
   if (error || !job) return response.status(404).json({ success: false, code: 'PLAN_JOB_NOT_FOUND', message: 'This floor-plan analysis job was not found.' });
-  if (job.status === 'succeeded') return response.status(409).json({ success: false, code: 'PLAN_JOB_ALREADY_COMPLETE', message: 'This floor-plan analysis has already completed.' });
+  if (job.status !== 'queued' && job.status !== 'failed') {
+    return response.status(409).json({ success: false, code: 'PLAN_JOB_RETRY_UNAVAILABLE', message: 'Only queued or failed plan analyses can be retried.' });
+  }
+  if (Number(job.attempts ?? 0) >= Number(job.max_attempts ?? 3)) {
+    return response.status(409).json({ success: false, code: 'PLAN_JOB_RETRY_LIMIT', message: 'This analysis reached its retry limit. Use Guided Trace to continue.' });
+  }
   const queuedAt = new Date().toISOString();
-  const reset = await client.from('jobs').update({ status: 'queued', queued_at: queuedAt, processing_at: null, failed_at: null, error: null, last_error_code: null, locked_at: null, locked_by: null, updated_at: queuedAt }).eq('id', job.id);
-  if (reset.error) return response.status(502).json({ success: false, code: 'PLAN_JOB_RETRY_FAILED', message: reset.error.message });
+  if (job.status === 'failed') {
+    const reset = await client.from('jobs').update({
+      status: 'queued', queued_at: queuedAt, available_at: queuedAt, processing_at: null, failed_at: null,
+      error: null, last_error_code: null, locked_at: null, locked_by: null, lease_token: null,
+      lease_expires_at: null, deadline_at: null, progress_stage: 'queued', updated_at: queuedAt,
+    }).eq('id', job.id).eq('project_id', projectId).eq('status', 'failed').select('id').maybeSingle();
+    if (reset.error || !reset.data) return response.status(409).json({ success: false, code: 'PLAN_JOB_RETRY_FAILED', message: 'The analysis changed before it could be retried.' });
+  }
   const dispatch = await dispatchPlanAnalysisJob(process.env, job.id);
   return response.status(202).json({ success: true, jobId: job.id, requestId: job.id, status: 'queued', queuedAt, dispatch });
 });
@@ -1429,18 +1440,24 @@ app.post('/api/projects/:projectId/floor-plans/initiate', requireProjectUser, as
 app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const projectId = String(request.params.projectId);
-  const { assetId, storagePath, fileName, mimeType, fileSize, analysisGuides, startAnalysis = true } = request.body ?? {};
+  const { assetId, storagePath, fileName, analysisGuides, pageNumber = 1, startAnalysis = true } = request.body ?? {};
   const requestedAnalysisMode = request.body?.analysisMode ?? 'assisted';
   if (requestedAnalysisMode !== 'assisted' && requestedAnalysisMode !== 'offline') {
     return response.status(400).json({ success: false, code: 'INVALID_ANALYSIS_MODE', message: 'analysisMode must be "assisted" or "offline".' });
+  }
+  if (!Number.isSafeInteger(pageNumber) || pageNumber < 1) {
+    return response.status(400).json({ success: false, code: 'INVALID_PLAN_PAGE', message: 'Choose a valid PDF sheet number.' });
   }
   if (!assetId || !storagePath || !fileName) {
     return response.status(400).json({ success: false, code: 'INVALID_COMPLETE_PAYLOAD', message: 'assetId, storagePath, and fileName are required.' });
   }
   const userId = authReq.ultidaUser!.id;
   const organizationId = authReq.ultidaUser!.organizationId;
-  const requiredPrefix = `${organizationId}/${projectId}/floor-plans/`;
-  if (!String(storagePath).startsWith(requiredPrefix)) return response.status(403).json({ success: false, code: 'INVALID_STORAGE_PATH', message: 'The upload path does not belong to this project.' });
+  const safeName = String(fileName).replace(/[^a-zA-Z0-9._-]/g, '-').replace(/-+/g, '-').slice(-120);
+  const expectedPath = `${organizationId}/${projectId}/floor-plans/${assetId}-${safeName}`;
+  if (storagePath !== expectedPath) {
+    return response.status(403).json({ success: false, code: 'INVALID_STORAGE_PATH', message: 'Use the file identity returned by secure upload initiation.' });
+  }
   // Keep the browser JWT for membership checks above, then use the trusted
   // server client for the private object verification and durable records.
   const client = getServerSupabaseClient();
@@ -1448,6 +1465,9 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
   try {
     const verified = await client.storage.from('project-assets').download(storagePath);
     if (verified.error || !verified.data) return response.status(409).json({ success: false, code: 'UPLOAD_NOT_FOUND', message: verified.error?.message ?? 'The uploaded object could not be verified.' });
+    if (verified.data.size > 25 * 1024 * 1024) {
+      return response.status(413).json({ success: false, code: 'PLAN_TOO_LARGE', message: 'Floor plans must be 25 MB or smaller.' });
+    }
     const mimeByExtension: Record<string, string> = {
       '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
       '.gif': 'image/gif', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff',
@@ -1464,11 +1484,18 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
       kind: 'floor_plan',
       storage_path: storagePath,
       mime_type: normalizedMimeType,
-      metadata: { originalName: fileName, size: Number(fileSize) || verified.data.size },
+      metadata: { originalName: fileName, size: verified.data.size, pageNumber },
       created_by: userId
     };
-    const asset = await client.from('project_assets').insert(assetPayload).select('id').single();
-    if (asset.error) return response.status(500).json({ success: false, code: 'ASSET_RECORD_FAILED', message: asset.error.message });
+    const inserted = await client.from('project_assets').insert(assetPayload).select('id').single();
+    const asset = inserted.error?.code === '23505'
+      ? await client.from('project_assets').select('id').eq('id', assetId)
+        .eq('project_id', projectId).eq('organization_id', organizationId)
+        .eq('storage_path', storagePath).eq('kind', 'floor_plan').eq('mime_type', normalizedMimeType).single()
+      : inserted;
+    if (asset.error || !asset.data) {
+      return response.status(500).json({ success: false, code: 'ASSET_RECORD_FAILED', message: 'The uploaded plan could not be registered.' });
+    }
     // Guided Plan Tracer is a first-class recovery path, not a fake AI result.
     // It preserves the immutable source asset and lets the designer produce
     // explicitly provisional geometry when a provider is unavailable.
@@ -1492,7 +1519,11 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
       const reason = 'reason' in job && typeof job.reason === 'string' ? job.reason : 'The file was stored, but analysis could not be queued.';
       return response.status(503).json({ success: false, code: 'PLAN_JOB_CREATE_FAILED', message: reason, detail: job });
     }
-    const dispatch = await dispatchPlanAnalysisJob(process.env, job.jobId);
+    const dispatch = job.status === 'queued'
+      ? await dispatchPlanAnalysisJob(process.env, job.jobId).catch(() => ({
+        dispatched: false, reason: 'The analysis queue could not be reached. Retry from the saved upload.',
+      }))
+      : undefined;
     return response.status(200).json({
       success: true,
       asset: { id: asset.data.id, storagePath, name: fileName, mimeType: normalizedMimeType },
