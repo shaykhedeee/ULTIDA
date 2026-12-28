@@ -624,17 +624,57 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
     })().catch(() => { if (live && !cachedLocal.length) setSaveState('Could not load saved furniture. Check your connection.'); });
     return () => { live = false; };
   }, [projectId, activeSpaceId, selectedRoom, moduleReload]);
-  useEffect(() => { setSelectedSavedModuleId(null); setModuleDraft(null); }, [activeSpaceId, selectedRoom]);
+  const [draftUserId, setDraftUserId] = useState<string | null>(null);
+  const [draftBase, setDraftBase] = useState<{ key: string; revision: string; values: NonNullable<typeof moduleDraft> } | null>(null);
+  useEffect(() => {
+    const listener = supabase?.auth.onAuthStateChange((_event, session) => {
+      setDraftUserId(session?.user.id ?? null);
+    });
+    return () => listener?.data.subscription.unsubscribe();
+  }, []);
+  useEffect(() => {
+    setDraftBase(null);
+    setSelectedSavedModuleId(null);
+    setModuleDraft(null);
+  }, [draftUserId, projectId, activeSpaceId, selectedRoom]);
+  useEffect(() => {
+    if (!draftBase || !moduleDraft || savingModule) return;
+    try {
+      if (JSON.stringify(moduleDraft) === JSON.stringify(draftBase.values)) {
+        localStorage.removeItem(draftBase.key);
+      } else {
+        localStorage.setItem(draftBase.key, JSON.stringify({ revision: draftBase.revision, values: moduleDraft }));
+      }
+    } catch {
+      // The open inspector still holds the draft when browser storage is unavailable.
+    }
+  }, [draftBase, moduleDraft, savingModule]);
+
   function selectSavedModule(item: any) {
     setSelectedSavedModuleId(item.id);
     if (item.position_json?.wallId) setSelectedWall(item.position_json.wallId);
     setSpacePanel('modules');
-    setModuleDraft({
+    const values = {
       widthMm: String(item.config_json?.widthMm ?? 1200),
       depthMm: String(item.config_json?.depthMm ?? 600),
       heightMm: String(item.config_json?.heightMm ?? 2100),
       offsetMm: String(item.position_json?.offsetMm ?? 30),
-    });
+    };
+    setModuleDraft(values);
+    setDraftBase(null);
+    if (!draftUserId || !projectId || !activeSpaceId || String(item.id).startsWith('local-mod-')) return;
+    const key = 'ultida.furniture-draft.v1:' + JSON.stringify([draftUserId, projectId, activeSpaceId, item.id]);
+    setDraftBase({ key, revision: item.updated_at, values });
+    try {
+      const stored = JSON.parse(localStorage.getItem(key) ?? 'null');
+      if (typeof stored?.revision === 'string' && Object.keys(values).every(field => typeof stored.values?.[field] === 'string')) {
+        setModuleDraft(stored.values);
+        setDraftBase({ key, revision: stored.revision, values });
+        setSaveState(stored.revision === item.updated_at ? 'Recovered unsaved furniture dimensions.' : 'The saved furniture changed. Compare the recovered dimensions before editing again.');
+      }
+    } catch {
+      // Open the saved dimensions if a stored draft cannot be read.
+    }
   }
   function computeWallPlacementCoords(targetWallId: string, offsetMm: number) {
     const roomWallsForLookup = sel?.room ? wallsForRoom(sel.room) : [];
@@ -674,12 +714,13 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       setSaveState('Enter positive width, depth and height, and an offset of zero or more. All values are millimetres.'); return;
     }
     const coords = computeWallPlacementCoords(targetWallId, values.offsetMm);
-    setModuleDraft({
+    const requestedDimensions = {
       widthMm: String(Math.round(values.widthMm)),
       depthMm: String(Math.round(values.depthMm)),
       heightMm: String(Math.round(values.heightMm)),
       offsetMm: String(Math.round(coords.offsetMm)),
-    });
+    };
+    setModuleDraft(requestedDimensions);
     setSavingModule(true);
     try {
       if (projectId && supabase && !String(item.id).startsWith('local-mod-')) {
@@ -689,7 +730,7 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
             body: JSON.stringify({
-              expectedUpdatedAt: item.updated_at,
+              expectedUpdatedAt: draftBase?.revision ?? item.updated_at,
               reason: 'Adjusted furniture in room studio',
               config: { widthMm: Math.round(values.widthMm), depthMm: Math.round(values.depthMm), heightMm: Math.round(values.heightMm) },
               position: { wallId: coords.wallId, offsetMm: Math.round(coords.offsetMm) },
@@ -700,6 +741,12 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
             throw new Error(payload?.message || 'Furniture changes could not be saved.');
           }
           if (response.ok && payload?.module) {
+            if (draftBase) {
+              try { localStorage.removeItem(draftBase.key); } catch { /* Storage unavailable. */ }
+              setDraftBase(current => current?.key === draftBase.key
+                ? { ...current, revision: payload.module.updated_at, values: requestedDimensions }
+                : current);
+            }
             const enriched = {
               ...payload.module,
               position_json: {
@@ -4840,6 +4887,12 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
                     <div className="saved-furniture-fields">{(['widthMm', 'depthMm', 'heightMm', 'offsetMm'] as const).map(key => <label key={key}>{({ widthMm: 'Width', depthMm: 'Depth', heightMm: 'Height', offsetMm: 'Wall offset' })[key]} (mm)<input type="number" min={key === 'offsetMm' ? 0 : 0.1} step="any" value={moduleDraft[key]} onChange={event => setModuleDraft(current => current ? { ...current, [key]: event.target.value } : current)} /></label>)}</div>
                     <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
                       <button type="button" className="btn-primary btn-sm" disabled={savingModule} onClick={() => void saveSelectedModule()}>{savingModule ? 'Saving furniture…' : 'Save furniture changes'}</button>
+                      {draftBase && <button type="button" className="btn-secondary btn-sm" disabled={savingModule}
+                        onClick={() => {
+                          setModuleDraft(draftBase.values);
+                          if (currentSelectedItem) setDraftBase({ ...draftBase, revision: currentSelectedItem.updated_at });
+                          setSaveState('Restored saved furniture dimensions.');
+                        }}>Discard draft</button>}
                       <button type="button" className="btn-secondary btn-sm" disabled={savingModule} onClick={() => { setSelectedSavedModuleId(null); setModuleDraft(null); }}>Done</button>
                     </div>
                   </div>
