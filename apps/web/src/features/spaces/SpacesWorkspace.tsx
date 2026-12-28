@@ -674,24 +674,6 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       setSaveState('Enter positive width, depth and height, and an offset of zero or more. All values are millimetres.'); return;
     }
     const coords = computeWallPlacementCoords(targetWallId, values.offsetMm);
-    const optimisticUpdated = {
-      ...item,
-      updated_at: new Date().toISOString(),
-      config_json: {
-        ...item.config_json,
-        widthMm: Math.round(values.widthMm),
-        depthMm: Math.round(values.depthMm),
-        heightMm: Math.round(values.heightMm),
-      },
-      position_json: {
-        ...item.position_json,
-        wallId: coords.wallId,
-        offsetMm: Math.round(coords.offsetMm),
-        xMm: coords.xMm,
-        yMm: coords.yMm,
-        rotationDeg: coords.rotationDeg,
-      },
-    };
     setModuleDraft({
       widthMm: String(Math.round(values.widthMm)),
       depthMm: String(Math.round(values.depthMm)),
@@ -699,11 +681,6 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       offsetMm: String(Math.round(coords.offsetMm)),
     });
     setSavingModule(true);
-    setSavedModules(current => {
-      const next = current.map(entry => entry.id === item.id ? optimisticUpdated : entry);
-      persistLocalRoomModules(next);
-      return next;
-    });
     try {
       if (projectId && supabase && !String(item.id).startsWith('local-mod-')) {
         const session = (await supabase.auth.getSession()).data.session;
@@ -719,6 +696,9 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
             }),
           });
           const payload = await response.json().catch(() => null);
+          if (!response.ok || !payload?.module) {
+            throw new Error(payload?.message || 'Furniture changes could not be saved.');
+          }
           if (response.ok && payload?.module) {
             const enriched = {
               ...payload.module,
@@ -735,12 +715,14 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
               return next;
             });
           }
-        }
+        } else throw new Error('Sign in to save these furniture changes.');
+      } else {
+        throw new Error('Save this furniture to the project before editing it.');
       }
       window.dispatchEvent(new CustomEvent('ultida:design-changed', { detail: { projectId } }));
       setSaveState(`✓ ${item.label} updated (${Math.round(values.widthMm)} × ${Math.round(values.depthMm)} × ${Math.round(values.heightMm)} mm at ${Math.round(coords.offsetMm)} mm offset).`);
-    } catch {
-      setSaveState(`✓ ${item.label} updated locally (${Math.round(values.widthMm)} × ${Math.round(values.depthMm)} × ${Math.round(values.heightMm)} mm).`);
+    } catch (error) {
+      setSaveState(`${error instanceof Error ? error.message : 'Furniture changes could not be saved.'} Your dimensions remain in the inspector.`);
     } finally {
       setSavingModule(false);
     }
@@ -748,6 +730,10 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
   function deleteSelectedSavedModule(moduleId: string) {
     const item = savedModules.find(entry => entry.id === moduleId);
     if (!item) return;
+    if (!String(item.id).startsWith('local-mod-')) {
+      setSaveState('Removing saved furniture is unavailable. The saved unit remains in the project.');
+      return;
+    }
     setSavedModules(current => {
       const next = current.filter(entry => entry.id !== moduleId);
       persistLocalRoomModules(next);
@@ -787,7 +773,7 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       return next;
     });
     selectSavedModule(cloned);
-    setSaveState(`✓ Duplicated ${item.label} along wall at ${Math.round(coords.offsetMm)} mm.`);
+    setSaveState(`Created a local draft copy of ${item.label}. Place a new unit from the library to save it to the project.`);
   }
   useEffect(() => {
     if (!projectId || !aiProposalRoomId || !aiProposals.length) return;
@@ -2489,7 +2475,10 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       ]);
       setSpacePanel('modules');
       const autoFitNote = effectiveModule.widthMm !== module.widthMm ? ` (auto-fitted from ${module.widthMm} mm to ${effectiveModule.widthMm} mm to fit wall)` : '';
-      setSaveState(`✓ Placed ${effectiveModule.name}${autoFitNote} at ${Math.round(placementOffsetMm)} mm on wall.${noteSuffix ? ` ${noteSuffix}` : ' Click the unit or use the inspector below to adjust Width, Depth, Height, or Wall Offset.'}`);
+      const localDraft = String(enrichedRecord.id).startsWith('local-mod-');
+      setSaveState(localDraft
+        ? `${effectiveModule.name} is a local draft and has not been saved to the project. Check your connection and place it again to save.`
+        : `✓ Placed ${effectiveModule.name}${autoFitNote} at ${Math.round(placementOffsetMm)} mm on wall.${noteSuffix ? ` ${noteSuffix}` : ' Click the unit or use the inspector below to adjust Width, Depth, Height, or Wall Offset.'}`);
       return true;
     };
 
