@@ -151,6 +151,7 @@ type Props = {
   proposals?: Array<{ id: string; kind: string; confidence: number; status: string; note: string; geometry?: Record<string, any> }>;
   analysisIssues?: Array<{ code: string; severity: 'warning' | 'critical'; entityId?: string; message: string }>;
   initialSnapshot?: any;
+  recoveredDraft?: any;
   layoutConfig?: any;
   onFile: (event: React.ChangeEvent<HTMLInputElement>) => void;
   onAnalyze?: () => void | Promise<void>;
@@ -452,6 +453,7 @@ export function PlanReviewWorkspace({
   proposals = [],
   analysisIssues = [],
   initialSnapshot,
+  recoveredDraft,
   onFile,
   onAnalyze,
   onStartManualReview,
@@ -568,6 +570,16 @@ export function PlanReviewWorkspace({
 
   useEffect(() => {
     if (!analysed) return;
+    if (Array.isArray(recoveredDraft?.elements)) {
+      setElements(recoveredDraft.elements);
+      setIssues(Array.isArray(recoveredDraft.issues) ? recoveredDraft.issues : []);
+      setScale(recoveredDraft.scale?.mmPerPixel > 0 ? recoveredDraft.scale : null);
+      setCeilingHeightMm(recoveredDraft.ceiling_height_mm ?? null);
+      if (recoveredDraft.geometryMode === 'initial_design' || recoveredDraft.geometryMode === 'final_production') {
+        setGeometryMode(recoveredDraft.geometryMode);
+      }
+      return;
+    }
     // Never ask the designer to resolve the same unusable zero-length wall
     // repeatedly. Those candidates contain no drawable source segment, so they
     // cannot become reliable plan geometry. Keep one transparent quality notice
@@ -656,7 +668,7 @@ export function PlanReviewWorkspace({
       optionB: 'Reject affected proposal',
     })));
     setSelectedId(mapped[0]?.id ?? null);
-  }, [analysed, proposals, analysisIssues]);
+  }, [analysed, proposals, analysisIssues, recoveredDraft]);
 
   const handleAutoFixRoomOverlaps = () => {
     setElements((curr) => {

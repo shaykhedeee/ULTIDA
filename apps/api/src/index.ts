@@ -527,13 +527,10 @@ app.post('/api/projects/:projectId/plan-analysis', requireProjectUser, async (re
 app.get('/api/projects/:projectId/plan-analysis/draft', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const client = getRequestSupabaseClient(request);
-  const { data, error } = await client
-    .from('plan_analysis_drafts')
-    .select('*')
-    .eq('project_id', authReq.ultidaUser!.projectId)
-    .order('updated_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  const analysisUuid = typeof request.query.analysisUuid === 'string' ? request.query.analysisUuid : null;
+  const drafts = client.from('plan_analysis_drafts').select('*').eq('project_id', authReq.ultidaUser!.projectId);
+  if (analysisUuid) drafts.eq('analysis_uuid', analysisUuid);
+  const { data, error } = await drafts.order('updated_at', { ascending: false }).limit(1).maybeSingle();
   if (error) return response.status(502).json({ success: false, code: 'PLAN_DRAFT_LOAD_FAILED', message: error.message });
   return response.json({ success: true, draft: data });
 });
@@ -1437,6 +1434,28 @@ app.post('/api/projects/:projectId/floor-plans/initiate', requireProjectUser, as
   }
 });
 
+app.get('/api/projects/:projectId/floor-plans/:assetId/source', requireProjectUser, async (request, response) => {
+  const actor = (request as import('./api-auth.js').AuthenticatedRequest).ultidaUser!;
+  const client = getServerSupabaseClient();
+  if (!client) return response.status(503).json({ success: false, message: 'Private plan storage is unavailable.' });
+  const asset = await client.from('project_assets').select('storage_path,mime_type,metadata')
+    .eq('id', request.params.assetId).eq('project_id', actor.projectId)
+    .eq('organization_id', actor.organizationId).eq('kind', 'floor_plan').maybeSingle();
+  if (asset.error || !asset.data) return response.status(404).json({ success: false, message: 'This plan source is unavailable.' });
+  const signed = await client.storage.from('project-assets').createSignedUrl(asset.data.storage_path, 300);
+  if (signed.error || !signed.data?.signedUrl) {
+    return response.status(503).json({ success: false, message: 'The saved plan could not be opened.' });
+  }
+  return response.set('Cache-Control', 'private, no-store').json({
+    success: true,
+    url: signed.data.signedUrl,
+    storagePath: asset.data.storage_path,
+    mimeType: asset.data.mime_type,
+    fileName: asset.data.metadata?.originalName ?? 'Floor plan',
+    pageNumber: asset.data.metadata?.pageNumber ?? 1,
+  });
+});
+
 app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const projectId = String(request.params.projectId);
@@ -1517,7 +1536,11 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
     const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId: asset.data.id, fileName, mimeType: normalizedMimeType, analysisMode: safeAnalysisMode, analysisGuides: sanitizedGuides, idempotencyKey: `plan:${projectId}:${asset.data.id}` }, userId);
     if (job.status === 'failed' || job.status === 'unavailable' || job.status === 'not_found') {
       const reason = 'reason' in job && typeof job.reason === 'string' ? job.reason : 'The file was stored, but analysis could not be queued.';
-      return response.status(503).json({ success: false, code: 'PLAN_JOB_CREATE_FAILED', message: reason, detail: job });
+      return response.status(503).json({
+        success: false, code: 'PLAN_JOB_CREATE_FAILED', message: reason,
+        asset: { id: asset.data.id, storagePath, name: fileName, mimeType: normalizedMimeType },
+        jobId: 'jobId' in job ? job.jobId : undefined,
+      });
     }
     const dispatch = job.status === 'queued'
       ? await dispatchPlanAnalysisJob(process.env, job.jobId).catch(() => ({

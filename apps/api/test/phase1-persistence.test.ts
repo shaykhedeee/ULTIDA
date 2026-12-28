@@ -61,6 +61,9 @@ test('signed floor-plan upload contract is protected and the legacy base64 route
     });
     assert.equal(complete.status, 401);
 
+    const privateSource = await fetch(`${baseUrl}/api/projects/proj-123/floor-plans/asset-123/source`);
+    assert.equal(privateSource.status, 401);
+
     const legacy = await fetch(`${baseUrl}/api/projects/proj-123/floor-plans`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
