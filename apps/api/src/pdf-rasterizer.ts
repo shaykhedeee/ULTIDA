@@ -9,7 +9,7 @@ export async function rasterizePdfPage(bytes: Uint8Array, pageNumber = 1): Promi
   const root = dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'));
   const task = getDocument({ data: Uint8Array.from(bytes),
     standardFontDataUrl: join(root, 'standard_fonts') + '/', cMapUrl: join(root, 'cmaps') + '/', cMapPacked: true,
-    useSystemFonts: false, stopAtErrors: true, maxImageSize: 16_000_000 });
+    useSystemFonts: false, stopAtErrors: true, canvasMaxAreaInBytes: 32 * 1024 * 1024 });
   try {
     const pdf = await task.promise;
     if (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > pdf.numPages) {

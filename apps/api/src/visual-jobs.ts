@@ -490,7 +490,8 @@ async function storeImage(client: SupabaseClient, context: { organizationId: str
   }
   const artifact = await client.from('artifacts').insert({ organization_id: context.organizationId, project_id: context.projectId, scene_version_id: context.sceneVersionId, job_id: context.jobId ?? null, kind: 'photoreal_render', status: 'ready', storage_path: path, provenance: metadata, created_by: context.actorId ?? null }).select('id').single();
   if (artifact.error) throw new Error(artifact.error.message);
-  const reference = await client.from('reference_library_items').insert({ organization_id: context.organizationId, project_id: context.projectId, asset_id: asset.data.id, title: `AI render ${new Date().toLocaleDateString('en-IN')}`, kind: 'render', tags: ['ai-render', result.provider], source: 'ultida-visual-studio', metadata, created_by: context.actorId ?? null });
+  const preview = result.provider === 'ultida-scene-preview';
+  const reference = await client.from('reference_library_items').insert({ organization_id: context.organizationId, project_id: context.projectId, asset_id: asset.data.id, title: `${preview ? '3D preview' : 'AI render'} ${new Date().toLocaleDateString('en-IN')}`, kind: 'render', tags: [preview ? 'scene-preview' : 'ai-render', result.provider], source: 'ultida-visual-studio', metadata, created_by: context.actorId ?? null });
   if (reference.error) throw new Error(reference.error.message);
   const signed = await client.storage.from('project-assets').createSignedUrl(path, 3600);
   if (signed.error) throw new Error(signed.error.message);
@@ -626,7 +627,7 @@ export async function exportSavedRenderPrompt(client: SupabaseClient, request: V
     referenceIds: referenceGuidance.ids, prompt: instructions.join('\n\n') };
 }
 
-export async function createVisualJob(environment: Record<string, string | undefined>, gateway: Gateway, request: VisualProposalRequest, actorId?: string, clientOverride?: SupabaseClient) {
+export async function createVisualJob(environment: Record<string, string | undefined>, gateway: Gateway, request: VisualProposalRequest, actorId?: string, clientOverride?: SupabaseClient, previewOnly = false) {
   const client = serverClient(environment, clientOverride);
   const jobId = crypto.randomUUID();
   let persistedJobId: string | null = null;
@@ -654,12 +655,13 @@ export async function createVisualJob(environment: Record<string, string | undef
       await compileSavedRenderPrompt(client, context, request);
     const normalizedRequest: VisualProposalRequest = { ...request, designIntent: effectiveDesignIntent, roomId: brief.roomId, camera: brief.camera, cameraId: renderCamera?.id, structuredPrompt, negativePrompt, promptVersion: brief.version };
     const inputFingerprint = renderInputFingerprint({ sceneVersionId: request.sceneVersionId, roomId: brief.roomId, operation: request.operation, targetModuleId: request.targetModuleId, targetComponentId: request.targetComponentId, targetMaterialId: request.targetMaterialId, targetSemanticSlot: request.targetSemanticSlot, style: brief.style, designIntent: effectiveDesignIntent, quality: brief.quality, camera: brief.camera, cameraId: renderCamera?.id, references: referenceGuidance.ids, geometryContract, structuredPrompt, negativePrompt, promptVersion: brief.version });
-    const idempotencyKey = request.idempotencyKey ?? `render:${inputFingerprint}`;
+    const idempotencyKey = previewOnly ? `scene-preview:${inputFingerprint}` : (request.idempotencyKey ?? `render:${inputFingerprint}`);
     
     const job = await client.from('jobs').insert({ organization_id: context.project.organization_id, project_id: request.projectId, kind: 'visual_proposal', status: 'queued', idempotency_key: idempotencyKey, input: { ...normalizedRequest, renderBrief: brief }, output: { reviewStatus: 'pending' }, attempts: 1, created_by: actorId ?? null }).select('id').single();
     if (job.error || !job.data) {
       if (job.error?.code === '23505' || /duplicate|unique/i.test(job.error?.message ?? '')) {
-        const existing = await client.from('jobs').select('id,status,output,error').eq('idempotency_key', idempotencyKey).maybeSingle();
+        const existing = await client.from('jobs').select('id,status,output,error')
+          .eq('project_id', request.projectId).eq('kind', 'visual_proposal').eq('idempotency_key', idempotencyKey).maybeSingle();
         if (existing.data) return { status: existing.data.status === 'succeeded' ? 'succeeded' as const : existing.data.status === 'failed' ? 'failed' as const : 'queued' as const, jobId: existing.data.id, output: existing.data.output, error: existing.data.error, deduplicated: true };
       }
       return { status: 'failed' as const, code: 'JOB_CREATE_FAILED', reason: job.error?.message ?? 'Visual job could not be created.', retryable: true };
@@ -732,7 +734,9 @@ export async function createVisualJob(environment: Record<string, string | undef
       input: { ...providerRequest, renderBrief: brief, technicalArtifacts, referenceIds: referenceGuidance.ids },
       output: { reviewStatus: 'pending', renderQa: deterministicQa, technicalArtifacts, baseHash: baseArtifacts.baseHash, inputFingerprint, referenceIds: referenceGuidance.ids, materialRevision: request.operation === 'material-swap' ? { targetModuleId: request.targetModuleId, targetComponentId: request.targetComponentId, targetMaterialId: request.targetMaterialId, targetSemanticSlot: request.targetSemanticSlot, maskId: selectedObjectMask?.id, materialReference: materialReference ? { id: materialReference.id, name: materialReference.name, kind: materialReference.kind } : null } : null },
     }).eq('id', job.data.id);
-    const result = await gateway.createVisualProposal(providerRequest);
+    const result = previewOnly
+      ? { status: 'succeeded', provider: 'ultida-scene-preview', model: 'deterministic-rgb', operation: request.operation }
+      : await gateway.createVisualProposal(providerRequest);
 
     if (result.status === 'provider_not_configured') {
       await client.from('jobs').update({ status: 'failed', error: result.message }).eq('id', job.data.id);
@@ -745,13 +749,15 @@ export async function createVisualJob(environment: Record<string, string | undef
     }
     
     if (result.status === 'succeeded') {
-      const image = await providerImageBytes(result);
+      const image = previewOnly
+        ? { bytes: dataUriToBytes(baseArtifacts.rgb.url), mimeType: 'image/png' }
+        : await providerImageBytes(result);
       // The deterministic scene is held to strict geometry QA before a
       // provider is called. AI pixels are evaluated against the same measured
       // doors, windows, sill/head, skirting, module and camera evidence, but
       // deviations remain review findings rather than silently discarding a
       // usable visual proposal. Construction output still requires the scene.
-      const renderQa = await evaluateRenderImageQA(context.scene, baseArtifacts, image.bytes, 'moderate');
+      const renderQa = previewOnly ? deterministicQa : await evaluateRenderImageQA(context.scene, baseArtifacts, image.bytes, 'moderate');
       if(request.operation==='material-swap') await addMaskEditQA(renderQa,baseArtifacts,image.bytes,selectedObjectMask?.id);
       const blockingQa = renderQa.issues.filter((issue) => issue.severity === 'blocking');
       if (blockingQa.length) {

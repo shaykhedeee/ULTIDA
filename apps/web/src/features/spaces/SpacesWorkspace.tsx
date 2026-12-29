@@ -626,6 +626,8 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
   }, [projectId, activeSpaceId, selectedRoom, moduleReload]);
   const [draftUserId, setDraftUserId] = useState<string | null>(null);
   const [draftBase, setDraftBase] = useState<{ key: string; revision: string; values: NonNullable<typeof moduleDraft> } | null>(null);
+  const [autoSaveDraft, setAutoSaveDraft] = useState<typeof moduleDraft>(null);
+  const [moduleConflict, setModuleConflict] = useState<{ id: string; updated_at: string; config_json: Record<string, number>; position_json: Record<string, number> } | null>(null);
   useEffect(() => {
     const listener = supabase?.auth.onAuthStateChange((_event, session) => {
       setDraftUserId(session?.user.id ?? null);
@@ -634,6 +636,8 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
   }, []);
   useEffect(() => {
     setDraftBase(null);
+    setAutoSaveDraft(null);
+    setModuleConflict(null);
     setSelectedSavedModuleId(null);
     setModuleDraft(null);
   }, [draftUserId, projectId, activeSpaceId, selectedRoom]);
@@ -651,6 +655,8 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
   }, [draftBase, moduleDraft, savingModule]);
 
   function selectSavedModule(item: any) {
+    setAutoSaveDraft(null);
+    setModuleConflict(null);
     setSelectedSavedModuleId(item.id);
     if (item.position_json?.wallId) setSelectedWall(item.position_json.wallId);
     setSpacePanel('modules');
@@ -696,7 +702,8 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
   }
   async function saveSelectedModule(overrides?: Partial<{ widthMm: number; depthMm: number; heightMm: number; offsetMm: number; wallId: string }>) {
     const item = savedModules.find(entry => entry.id === selectedSavedModuleId);
-    if (!item || (!moduleDraft && !overrides) || savingModule) return;
+    if (!item || (!moduleDraft && !overrides) || savingModule || moduleConflict?.id === item.id) return;
+    setAutoSaveDraft(null);
     const rawDraft = moduleDraft ?? {
       widthMm: String(item.config_json?.widthMm ?? 1200),
       depthMm: String(item.config_json?.depthMm ?? 600),
@@ -721,12 +728,15 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       offsetMm: String(Math.round(coords.offsetMm)),
     };
     setModuleDraft(requestedDimensions);
+    if (draftBase) {
+      try { localStorage.setItem(draftBase.key, JSON.stringify({ revision: draftBase.revision, values: requestedDimensions })); } catch { /* Keep the open draft. */ }
+    }
     setSavingModule(true);
     try {
       if (projectId && supabase && !String(item.id).startsWith('local-mod-')) {
         const session = (await supabase.auth.getSession()).data.session;
         if (session?.access_token) {
-          const response = await fetch(`${getApiBase()}/projects/${projectId}/module-instances/${item.id}`, {
+          const response = await enqueueRoomSave(String(item.space_id), () => fetch(`${getApiBase()}/projects/${projectId}/module-instances/${item.id}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
             body: JSON.stringify({
@@ -735,9 +745,10 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
               config: { widthMm: Math.round(values.widthMm), depthMm: Math.round(values.depthMm), heightMm: Math.round(values.heightMm) },
               position: { wallId: coords.wallId, offsetMm: Math.round(coords.offsetMm) },
             }),
-          });
+          }));
           const payload = await response.json().catch(() => null);
           if (!response.ok || !payload?.module) {
+            if (payload?.code === 'MODULE_EDIT_STALE' && payload.current?.id === item.id) setModuleConflict(payload.current);
             throw new Error(payload?.message || 'Furniture changes could not be saved.');
           }
           if (response.ok && payload?.module) {
@@ -774,6 +785,14 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       setSavingModule(false);
     }
   }
+  useEffect(() => {
+    if (!autoSaveDraft || autoSaveDraft !== moduleDraft || !draftBase || savingModule || moduleConflict) return;
+    const valid = Object.entries(autoSaveDraft).every(([field, value]) =>
+      value.trim() && Number.isFinite(Number(value)) && (field === 'offsetMm' ? Number(value) >= 0 : Number(value) > 0));
+    if (!valid || JSON.stringify(autoSaveDraft) === JSON.stringify(draftBase.values)) return;
+    const timer = window.setTimeout(() => void saveSelectedModule(), 750);
+    return () => window.clearTimeout(timer);
+  }, [autoSaveDraft, moduleDraft, draftBase, savingModule, selectedSavedModuleId, moduleConflict]);
   function deleteSelectedSavedModule(moduleId: string) {
     const item = savedModules.find(entry => entry.id === moduleId);
     if (!item) return;
@@ -2524,9 +2543,9 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       const autoFitNote = effectiveModule.widthMm !== module.widthMm ? ` (auto-fitted from ${module.widthMm} mm to ${effectiveModule.widthMm} mm to fit wall)` : '';
       const localDraft = String(enrichedRecord.id).startsWith('local-mod-');
       setSaveState(localDraft
-        ? `${effectiveModule.name} is a local draft and has not been saved to the project. Check your connection and place it again to save.`
+        ? `${noteSuffix ? noteSuffix + ' ' : ''}${effectiveModule.name} is saved as a local draft only. Remove the draft before trying the placement again.`
         : `✓ Placed ${effectiveModule.name}${autoFitNote} at ${Math.round(placementOffsetMm)} mm on wall.${noteSuffix ? ` ${noteSuffix}` : ' Click the unit or use the inspector below to adjust Width, Depth, Height, or Wall Offset.'}`);
-      return true;
+      return !localDraft;
     };
 
     const fallbackLocalRecord = {
@@ -2564,7 +2583,7 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
 
     setSaveState(`Placing ${effectiveModule.name} on the measured wall…`);
     try {
-      const persistedRoom = roomWithRequirement.spaceRecordId && roomWithRequirement === sel.room
+      const persistedRoom = roomWithRequirement.spaceRecordId
         ? roomWithRequirement
         : await persistRoom(roomWithRequirement, roomWithRequirement.verificationStatus ?? 'unverified');
       if (!persistedRoom?.spaceRecordId) {
@@ -2582,13 +2601,16 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
       if (!session?.access_token) {
         return commitPlacedModuleState(fallbackLocalRecord, persistedRoom);
       }
-      const response = await fetch(`${getApiBase()}/projects/${projectId}/module-instances`, {
+      const requestId = crypto.randomUUID();
+      const place = () => fetch(`${getApiBase()}/projects/${projectId}/module-instances`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
         body: JSON.stringify({
+          requestId,
           spaceId: persistedRoom.spaceRecordId,
           templateId: effectiveModule.id,
           category: effectiveModule.family,
+          requiredFurnitureKey: categoryKey,
           label: effectiveModule.name,
           config: {
             family: effectiveModule.family,
@@ -2602,9 +2624,10 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
           position: { wallId: activeCatalogWall.id, offsetMm: placementOffsetMm },
         }),
       });
+      const response = await enqueueRoomSave(persistedRoom.spaceRecordId, () => place().catch(() => place()));
       const payload = await response.json().catch(() => null);
       if (!response.ok || !payload?.module?.id) {
-        return commitPlacedModuleState(fallbackLocalRecord, persistedRoom);
+        return commitPlacedModuleState(fallbackLocalRecord, persistedRoom, payload?.message ?? 'The server could not save this placement.');
       }
       setModuleReload(current => current + 1);
       return commitPlacedModuleState(payload.module, persistedRoom);
@@ -4884,12 +4907,34 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
                       </div>
                     )}
 
-                    <div className="saved-furniture-fields">{(['widthMm', 'depthMm', 'heightMm', 'offsetMm'] as const).map(key => <label key={key}>{({ widthMm: 'Width', depthMm: 'Depth', heightMm: 'Height', offsetMm: 'Wall offset' })[key]} (mm)<input type="number" min={key === 'offsetMm' ? 0 : 0.1} step="any" value={moduleDraft[key]} onChange={event => setModuleDraft(current => current ? { ...current, [key]: event.target.value } : current)} /></label>)}</div>
+                    <div className="saved-furniture-fields">{(['widthMm', 'depthMm', 'heightMm', 'offsetMm'] as const).map(key => <label key={key}>{({ widthMm: 'Width', depthMm: 'Depth', heightMm: 'Height', offsetMm: 'Wall offset' })[key]} (mm)<input type="number" min={key === 'offsetMm' ? 0 : 0.1} step="any" value={moduleDraft[key]} disabled={savingModule} onChange={event => {
+                      const next = { ...moduleDraft, [key]: event.target.value };
+                      setModuleDraft(next);
+                      setAutoSaveDraft(next);
+                    }} /></label>)}</div>
+                    {moduleConflict?.id === selectedSavedModuleId && <div role="alert">
+                      <p>Saved by another editor: {moduleConflict.config_json.widthMm} × {moduleConflict.config_json.depthMm} × {moduleConflict.config_json.heightMm} mm, offset {moduleConflict.position_json.offsetMm} mm. Your proposed dimensions are still in the fields above.</p>
+                      <button type="button" onClick={() => {
+                        if (draftBase) {
+                          try { localStorage.removeItem(draftBase.key); } catch { /* Storage unavailable. */ }
+                        }
+                        setSavedModules(current => current.map(item => item.id === moduleConflict.id ? moduleConflict : item));
+                        selectSavedModule(moduleConflict);
+                      }}>Discard draft and use saved version</button>
+                      {draftBase && <button type="button" onClick={() => {
+                        setSavedModules(current => current.map(item => item.id === moduleConflict.id ? moduleConflict : item));
+                        setDraftBase({ ...draftBase, revision: moduleConflict.updated_at });
+                        setAutoSaveDraft(null);
+                        setModuleConflict(null);
+                        setSaveState('Your proposed dimensions are ready to save against the current revision.');
+                      }}>Keep my draft for review</button>}
+                    </div>}
                     <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
-                      <button type="button" className="btn-primary btn-sm" disabled={savingModule} onClick={() => void saveSelectedModule()}>{savingModule ? 'Saving furniture…' : 'Save furniture changes'}</button>
+                      <button type="button" className="btn-primary btn-sm" disabled={savingModule || moduleConflict?.id === selectedSavedModuleId} onClick={() => void saveSelectedModule()}>{savingModule ? 'Saving furniture…' : 'Save furniture changes'}</button>
                       {draftBase && <button type="button" className="btn-secondary btn-sm" disabled={savingModule}
                         onClick={() => {
                           setModuleDraft(draftBase.values);
+                          setAutoSaveDraft(null);
                           if (currentSelectedItem) setDraftBase({ ...draftBase, revision: currentSelectedItem.updated_at });
                           setSaveState('Restored saved furniture dimensions.');
                         }}>Discard draft</button>}

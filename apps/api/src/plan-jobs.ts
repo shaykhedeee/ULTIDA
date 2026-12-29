@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
+import { plotDxfPlan } from '@ultida/drawing-core/browser';
 import type { Worker } from 'tesseract.js';
 import { analyzePlanWithProvider, type AnalysisGuideRegion } from './plan-analyzer.js';
 import { reconcilePlan, type CvTraceResult, type VisionSemanticResult } from './plan/reconcile_plan.js';
@@ -16,7 +17,7 @@ import { createLocalOcrWorker, hasLocalOcrAssets } from './local-ocr.js';
 
 const execFileAsync = promisify(execFile);
 type Environment = Record<string, string | undefined>;
-type PlanJobRequest = { projectId: string; sourceAssetId: string; fileName: string; mimeType: string; pageNumber?: number; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[]; idempotencyKey?: string };
+type PlanJobRequest = { projectId: string; sourceAssetId: string; fileName: string; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[] };
 function normalizePlanAnalysisMode(value: unknown): 'offline' | 'assisted' { return value === 'offline' ? 'offline' : 'assisted'; }
 function analysisProvenance(analysisMode: 'offline' | 'assisted', provider: string | undefined) {
   if (analysisMode === 'offline' || provider === 'native-local') {
@@ -511,8 +512,19 @@ async function rasterizePdf(bytes: Uint8Array, pageNumber: number) {
 export async function createPlanAnalysisJob(environment: Environment, request: PlanJobRequest, actorId: string) {
   const client = serverClient(environment);
   if (!client) return { status: 'unavailable' as const, code: 'PLAN_JOB_PERSISTENCE_UNAVAILABLE', reason: 'A server-only Supabase secret key is required for durable plan analysis.' };
-  const idempotencyKey = request.idempotencyKey || `plan:${request.projectId}:${request.sourceAssetId}`;
-  const existing = await client.from('jobs').select('id,status,output,error,request_id,attempts,max_attempts,queued_at,processing_at,completed_at,failed_at,last_error_code').eq('idempotency_key', idempotencyKey).maybeSingle();
+  const [project, asset] = await Promise.all([
+    client.from('projects').select('organization_id').eq('id', request.projectId).single(),
+    client.from('project_assets').select('id,organization_id,storage_path,mime_type,metadata')
+      .eq('id', request.sourceAssetId).eq('project_id', request.projectId).eq('kind', 'floor_plan').single()
+  ]);
+  if (project.error || asset.error || !project.data || asset.data?.organization_id !== project.data.organization_id) {
+    return { status: 'not_found' as const, reason: 'The project or its uploaded floor-plan asset was not found.' };
+  }
+  const storedPage = asset.data.metadata?.pageNumber;
+  const pageNumber = asset.data.mime_type === 'application/pdf' && Number.isSafeInteger(storedPage) && storedPage > 0 ? storedPage : 1;
+  const idempotencyKey = `plan:${request.projectId}:${request.sourceAssetId}${pageNumber > 1 ? `:sheet:${pageNumber}` : ''}`;
+  const existing = await client.from('jobs').select('id,status,output,error,request_id,attempts,max_attempts,queued_at,processing_at,completed_at,failed_at,last_error_code')
+    .eq('project_id', request.projectId).eq('kind', 'plan-analysis').eq('idempotency_key', idempotencyKey).maybeSingle();
   if (existing.data) {
     // A user may correct their brief, guides, or provider configuration after a
     // terminal analysis failure. Preserve the same durable job/source lineage,
@@ -550,11 +562,6 @@ export async function createPlanAnalysisJob(environment: Environment, request: P
     }
     return { status: existing.data.status as 'queued' | 'running' | 'succeeded' | 'failed', jobId: existing.data.id, requestId: existing.data.request_id, attempts: existing.data.attempts, maxAttempts: existing.data.max_attempts, output: existing.data.output, error: existing.data.error };
   }
-  const [project, asset] = await Promise.all([
-    client.from('projects').select('organization_id').eq('id', request.projectId).single(),
-    client.from('project_assets').select('id,storage_path,mime_type').eq('id', request.sourceAssetId).eq('project_id', request.projectId).single()
-  ]);
-  if (project.error || asset.error || !project.data || !asset.data) return { status: 'not_found' as const, reason: 'The project or its uploaded floor-plan asset was not found.' };
   const requestId = crypto.randomUUID();
   const queuedAt = new Date().toISOString();
   // This is an identity marker, not a caller-controlled callback. The Worker
@@ -568,7 +575,7 @@ export async function createPlanAnalysisJob(environment: Environment, request: P
     kind: 'plan-analysis',
     status: 'queued',
     idempotency_key: idempotencyKey,
-    input: { sourceAssetId: request.sourceAssetId, pageNumber: request.pageNumber ?? 1, fileName: request.fileName, mimeType: request.mimeType, storagePath: asset.data.storage_path, analysisMode: normalizePlanAnalysisMode(request.analysisMode), analysisGuides: Array.isArray(request.analysisGuides) ? request.analysisGuides.slice(0, 24) : [], callbackBase },
+    input: { sourceAssetId: request.sourceAssetId, pageNumber, fileName: asset.data.metadata?.originalName ?? request.fileName, mimeType: asset.data.mime_type, storagePath: asset.data.storage_path, analysisMode: normalizePlanAnalysisMode(request.analysisMode), analysisGuides: Array.isArray(request.analysisGuides) ? request.analysisGuides.slice(0, 24) : [], callbackBase },
     output: {}, request_id: requestId, queued_at: queuedAt,
     created_by: actorId
   }).select('id').single();
@@ -646,16 +653,18 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
       const downloaded = await client.storage.from('project-assets').download(input.storagePath);
       if (downloaded.error || !downloaded.data) throw new Error(downloaded.error?.message ?? 'The uploaded plan asset could not be downloaded.');
       const original = new Uint8Array(await downloaded.data.arrayBuffer());
-      const detectedMimeType = input.mimeType === 'application/pdf' ? null : detectRasterMimeType(original);
+      const cadPlan = input.mimeType === 'application/dxf' ? plotDxfPlan(new TextDecoder().decode(original)) : null;
+      const detectedMimeType = detectRasterMimeType(original);
       const sourceRasterMimeType = detectedMimeType ?? input.mimeType;
-      const rawRaster = input.mimeType === 'application/pdf' ? await rasterizePdf(original, input.pageNumber ?? 1) : original;
-      const normalized = await normalizeRasterForVision(environment, rawRaster, input.mimeType === 'application/pdf' ? 'image/png' : sourceRasterMimeType);
+      const converted = cadPlan ? await sharp(Buffer.from(cadPlan.svg)).png().toBuffer()
+        : input.mimeType === 'application/pdf' ? await rasterizePdf(original, input.pageNumber ?? 1) : null;
+      const normalized = await normalizeRasterForVision(environment, converted ?? original, converted ? 'image/png' : sourceRasterMimeType);
       const raster = normalized.bytes;
       const analysisMimeType = normalized.mimeType;
       const briefRes = await client.from('project_briefs').select('brief').eq('project_id', job.project_id).maybeSingle();
       await updateProgress('analysing', 'Reading rooms, walls and openings…');
       const stageStartedAt = Date.now();
-      const analysisMode = normalizePlanAnalysisMode(input.analysisMode);
+      const analysisMode = cadPlan ? 'offline' : normalizePlanAnalysisMode(input.analysisMode);
       const timed = async <T>(name: string, task: Promise<T>) => {
         const startedAt = Date.now();
         const value = await task;
@@ -718,6 +727,12 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
         };
       }
       if (!analysis) throw analysisAttempt.value.error ?? new Error('Local floor-plan analysis could not be created. Retry the image, or trace the visible structure in guided review.');
+      if (cadPlan?.omittedEntityCount) {
+        analysis.topologyIssues = [...(analysis.topologyIssues ?? []), {
+          code: 'DXF_ENTITIES_OMITTED', severity: 'warning',
+          message: `The preview omits ${cadPlan.omittedEntityCount} unsupported entities. Compare with the original before approving the plan.`,
+        }];
+      }
 
       const ocrAttached = attachPositionedOcrToDimensions(
         analysis.proposals as Array<{ kind: string; geometry: Record<string, unknown>; confidence?: number; note?: string; source?: string }>,

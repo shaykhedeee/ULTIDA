@@ -11,13 +11,13 @@ type Project = { id: string; name: string };
 type Tool = { id: string; label: string; mode: string; requires: string[] };
 type NextAction = { method: string; path: string; body: Record<string, unknown> };
 type ProgressProposal = { projectId: string; pipeline: ProjectPipeline };
-type Message = { role: 'aura' | 'designer'; text: string; tools?: Tool[]; next?: NextAction | null; recovery?: string; progressProposal?: ProgressProposal; safety?: { geometryAuthority?: string; requiresApproval?: boolean; rollback?: boolean } };
+type RenderDraft = { projectId: string; sceneVersionId: string; roomId: string; cameraId: string | null };
+type Message = { role: 'aura' | 'designer'; text: string; tools?: Tool[]; next?: NextAction | null; recovery?: string; progressProposal?: ProgressProposal; renderDraft?: RenderDraft; renderPrompt?: string; safety?: { geometryAuthority?: string; requiresApproval?: boolean; rollback?: boolean } };
 
 const prompts = [
   { label: 'Check workflow', text: 'Explain the current blockers and the next safe action for this project.' },
   { label: 'Suggest modules', text: 'Propose suitable modular furniture for the selected room using the approved project context.' },
   { label: 'Review materials', text: 'Suggest a laminate and hardware direction as a reviewable proposal.' },
-  { label: 'Prepare render', text: 'Explain what is required to prepare a scene-locked render revision.' },
 ];
 
 async function authHeaders(): Promise<Record<string, string>> {
@@ -89,6 +89,8 @@ export function AuraChat() {
         text: payload.message ?? payload.error ?? 'AURA could not prepare a response.',
         tools: Array.isArray(payload.tools) ? payload.tools : [],
         next: payload.next ?? null,
+        renderDraft: payload.renderDraft,
+        renderPrompt: payload.renderPrompt,
         recovery: payload.recovery,
         safety: payload.safety,
       }]);
@@ -132,6 +134,29 @@ export function AuraChat() {
     }
   }
 
+  async function confirmRender(draft: RenderDraft) {
+    if (busy || draft.projectId !== projectId) return;
+    setBusy(true);
+    try {
+      const response = await fetch(`${apiBase}/projects/${projectId}/renders`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders()) },
+        body: JSON.stringify({ sceneVersionId: draft.sceneVersionId, options: { roomId: draft.roomId,
+          cameraId: draft.cameraId, style: 'Neutral studio lighting', previewOnly: true } }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.result?.message ?? data.message ?? 'The scene preview could not be saved.');
+      setMessages(current => [
+        ...current.map(message => message.renderDraft === draft ? { ...message, renderDraft: undefined } : message),
+        { role: 'aura', text: data.result?.status === 'succeeded'
+          ? '3D preview saved to this project’s render gallery.' : 'This preview is already processing. Check the project render gallery shortly.' },
+      ]);
+    } catch (error) {
+      setMessages(current => [...current, { role: 'aura', text: error instanceof Error ? error.message : 'The preview failed.' }]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <main className="aura-workspace">
     <header className="aura-hero">
       <div>
@@ -170,13 +195,22 @@ export function AuraChat() {
             <p>{message.text}</p>
             {message.progressProposal && <button type="button" disabled={busy}
               onClick={() => { if (message.progressProposal) void confirmProgress(message.progressProposal); }}>Confirm next action</button>}
-            {message.tools?.length ? <div className="aura-tool-actions">{message.tools.map((tool) => <div className="aura-tool-action" key={tool.id}><div><strong>{tool.label}</strong><small>{tool.mode} · {tool.requires.join(', ') || 'project context'}</small></div>{message.next ? <button type="button" onClick={() => void preview(message, tool)} disabled={busy}>Prepare preview <ArrowRight size={13} /></button> : null}</div>)}</div> : null}
+            {message.renderDraft && <button type="button" disabled={busy}
+              onClick={() => { if (message.renderDraft) void confirmRender(message.renderDraft); }}>Save 3D preview</button>}
+            {message.renderPrompt && <details><summary>Render prompt</summary>
+              <textarea aria-label="Render prompt" value={message.renderPrompt} readOnly rows={8} />
+            </details>}
+            {message.tools?.length ? <div className="aura-tool-actions">{message.tools.map((tool) => <div className="aura-tool-action" key={tool.id}><div><strong>{tool.label}</strong><small>{tool.mode} · {tool.requires.join(', ') || 'project context'}</small></div>{message.next?.path === `/api/aura/tools/${tool.id}/preview` ? <button type="button" onClick={() => void preview(message, tool)} disabled={busy}>Prepare preview <ArrowRight size={13} /></button> : null}</div>)}</div> : null}
             {message.recovery ? <small className="aura-recovery">Next: {message.recovery}</small> : null}
             {message.safety ? <small className="aura-safety-line">{message.safety.requiresApproval ? 'Approval required' : 'Read-only'} · {message.safety.geometryAuthority ?? 'Project context'}{message.safety.rollback ? ' · rollback available' : ''}</small> : null}
           </article>)}
           {busy ? <div className="aura-working"><Loader2 size={15} className="ultida-spinner" /> AURA is reading the permitted project context…</div> : null}
         </div>
         <div className="aura-suggestions" aria-label="Suggested AURA requests"><button type="button" disabled={!projectId || busy} onClick={() => void send('What changed in Project Progress?')}>Recent project revisions</button><button type="button" disabled={!projectId || busy} onClick={() => setInput('Set next action for ROOM / FILE to: ACTION')}>Set revision next action</button>{prompts.map((prompt) => <button key={prompt.label} type="button" onClick={() => void send(prompt.text)} disabled={!projectId || busy}>{prompt.label}</button>)}</div>
+        <div className="aura-suggestions" aria-label="Room actions">
+          <button type="button" disabled={!projectId || busy} onClick={() => setInput('Prepare render for ')}>Prepare room render</button>
+          <button type="button" disabled={!projectId || busy} onClick={() => setInput('Material requirements for ')}>Check room materials</button>
+        </div>
         <form className="aura-composer" onSubmit={(event) => { event.preventDefault(); void send(); }}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder={projectId ? 'Ask AURA about this project…' : 'Select a project to begin'} disabled={!projectId || busy} /><button type="submit" disabled={!projectId || !input.trim() || busy}><Send size={16} /><span>Send</span></button></form>
       </section>
     </section>

@@ -1806,7 +1806,7 @@ export function PlanReviewWorkspace({
               <>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', border: '1px solid var(--line)', borderRadius: 7, background: 'var(--surface)', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
                   <Upload size={14} /> Upload Plan File
-                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif" onChange={onFile} disabled={uploadingSource} style={{ display: 'none' }} />
+                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,application/dxf,.dxf,.tif,.tiff,.heic,.heif" onChange={onFile} disabled={uploadingSource} style={{ display: 'none' }} />
                 </label>
                 {pdfSheetCount > 1 && <label>
                   PDF sheet
@@ -2575,11 +2575,11 @@ export function PlanReviewWorkspace({
                 <div className="canvas-empty-card">
                   <div className="canvas-empty-badge">Phase 2 • Architectural Blueprint Canvas</div>
                   <h3>Floor Plan Intelligence & Verification</h3>
-                  <p>A dimensioned PDF works best. Use a clear PNG or JPEG for scans. Choose the floor-plan sheet in a multi-page PDF before tracing.</p>
+                  <p>Use a dimensioned PDF for builder plans, an ASCII DXF with drawing units for CAD linework, or a clear PNG or JPEG for scans. Choose the correct PDF sheet before tracing.</p>
                   <div className="canvas-empty-actions">
                     <label className="canvas-upload-btn">
                       <Upload size={15} /> Upload Floor Plan File
-                      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif" onChange={onFile} disabled={uploadingSource} style={{ display: 'none' }} />
+                      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,application/dxf,.dxf,.tif,.tiff,.heic,.heif" onChange={onFile} disabled={uploadingSource} style={{ display: 'none' }} />
                     </label>
                     <button type="button" className="canvas-demo-btn" onClick={loadDemoFloorPlan}>
                       <Sparkles size={15} style={{ color: 'var(--gold)' }} /> Load Demo 2BHK Plan

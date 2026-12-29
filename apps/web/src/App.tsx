@@ -518,7 +518,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
 
   // Plan state
   const [planFile, setPlanFile] = useState<File | null>(null);
-  const [planAnalysisMode, setPlanAnalysisMode] = useState<'offline' | 'assisted'>('assisted');
+  const [planAnalysisMode, setPlanAnalysisMode] = useState<'offline' | 'assisted'>('offline');
   const uploadedPlanRef = useRef<{
     projectId: string;
     file: File;
@@ -739,7 +739,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
       setPlanFile(file);
       setSourceAssetId(receipt.assetId);
       setPdfSheet(stored.mimeType === 'application/pdf' ? stored.pageNumber : null);
-      if (stored.mimeType !== 'application/pdf') setPlanPreview(URL.createObjectURL(file));
+      if (!['application/pdf', 'application/dxf'].includes(stored.mimeType)) setPlanPreview(URL.createObjectURL(file));
       if (typeof receipt.jobId === 'string') {
         setPlanAnalysed(false);
         setAnalysisJobId(receipt.jobId);
@@ -993,6 +993,21 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
   });
 
   const isPdfPlan = planFile ? floorPlanMimeType(planFile) === 'application/pdf' : false;
+  const isDxfPlan = planFile ? floorPlanMimeType(planFile) === 'application/dxf' : false;
+  useEffect(() => {
+    if (!planFile || !isDxfPlan) return;
+    let active = true;
+    void Promise.all([import('@ultida/drawing-core/browser'), planFile.text()]).then(([{ plotDxfPlan }, source]) => {
+      if (!active) return;
+      const plot = plotDxfPlan(source);
+      setPlanPreview(URL.createObjectURL(new Blob([plot.svg], { type: 'image/svg+xml' })));
+      const exclusions = plot.omittedEntityCount ? ` ${plot.omittedEntityCount} unsupported entities were omitted.` : '';
+      setPlanStatus(`DXF linework ready.${exclusions} Verify scale against a known dimension before approval.`);
+    }).catch(error => {
+      if (active) setPlanStatus(error instanceof Error ? error.message : 'This DXF could not be previewed.');
+    });
+    return () => { active = false; };
+  }, [planFile, isDxfPlan]);
   useEffect(() => {
     if (!planFile || !isPdfPlan) return;
     let active = true;
@@ -1063,7 +1078,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
       '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
       '.gif': 'image/gif', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff',
       '.avif': 'image/avif', '.heic': 'image/heic', '.heif': 'image/heif', '.svg': 'image/svg+xml',
-      '.pdf': 'application/pdf',
+      '.pdf': 'application/pdf', '.dxf': 'application/dxf',
     };
     return byExtension[extension] ?? file.type;
   }
@@ -1074,6 +1089,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
     if (isPdfPlan && (!planPreview || (pdfSheetCount > 1 && pdfSheet === null))) {
       return setPlanStatus('Open a PDF sheet before starting review.');
     }
+    if (isDxfPlan && !planPreview) return setPlanStatus('Open a supported DXF preview before starting review.');
 
     if (!projectId) return setPlanStatus('Create or open a project before analysing a floor plan.');
     if (localDemoMode) {
@@ -1686,7 +1702,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
               setAnalysisGuides([]);
               setPdfSheet(sheet);
             }}
-            awaitingSourcePreview={isPdfPlan && !planPreview}
+            awaitingSourcePreview={(isPdfPlan || isDxfPlan) && !planPreview}
             uploadingSource={uploadingPlan}
             sourceAssetId={sourceAssetId}
             fileName={planFile?.name}

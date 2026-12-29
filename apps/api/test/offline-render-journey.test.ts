@@ -114,4 +114,12 @@ test('measured kitchen uses a saved camera and reloads the stored offline render
   assert.equal(updatedGallery.renders?.length, 2);
   assert.ok(updatedGallery.renders?.every(item => item.signedUrl && item.scene_version_id === 'scene-1'));
   assert.notDeepEqual(objects.get(rows.project_assets[0].storage_path), objects.get(rows.project_assets[1].storage_path));
+  const preview = await createVisualJob({}, gateway as never, request as never, 'designer', client as never, true);
+  assert.equal(preview.status, 'succeeded', JSON.stringify(preview));
+  assert.equal(providerCalls, 2, 'Saving a deterministic preview must never invoke the image provider.');
+  assert.match(rows.jobs[2].idempotency_key, /^scene-preview:/);
+  assert.equal(rows.project_assets[2].metadata.provider, 'ultida-scene-preview');
+  const withPreview = await listProjectRenders({}, projectId, client as never);
+  assert.equal(withPreview.renders?.length, 3);
+  assert.ok(withPreview.renders?.some(item => item.provenance?.provider === 'ultida-scene-preview' && item.signedUrl));
 });

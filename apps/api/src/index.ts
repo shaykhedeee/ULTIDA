@@ -1,6 +1,6 @@
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { selectProjectDossierScenes } from './project-dossier-manifest.js';
-import { nestLaminateFaces, generateNestingSheetsSvg } from '@ultida/drawing-core';
+import { buildMaterialRequirements, nestLaminateFaces, generateNestingSheetsSvg } from '@ultida/drawing-core';
 import { applyProductionReleaseAuthority, productionReviewFingerprint } from './production-release-authority.js';
 import { sceneDocumentSections } from './scene-document-sections.js';
 import { resolvePartMaterial } from './scene-part-material.js';
@@ -464,10 +464,10 @@ app.post('/api/catalog/validate-placement', (request, response) => {
 
 app.post('/api/plan/analyze', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
-  const { projectId, sourceAssetId, fileName, mimeType, idempotencyKey } = request.body ?? {};
+  const { projectId, sourceAssetId, fileName, mimeType } = request.body ?? {};
   if (typeof sourceAssetId !== 'string' || typeof fileName !== 'string' || typeof mimeType !== 'string') return response.status(400).json({ success: false, code: 'INVALID_PLAN_UPLOAD', message: 'A stored sourceAssetId, file name and MIME type are required.' });
-  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff', 'image/avif', 'image/heic', 'image/heif', 'image/svg+xml', 'application/pdf'].includes(mimeType)) return response.status(400).json({ success: false, code: 'UNSUPPORTED_PLAN', message: 'Upload a supported floor-plan image or PDF.' });
-  const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId, fileName, mimeType, idempotencyKey }, authReq.ultidaUser!.id);
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff', 'image/avif', 'image/heic', 'image/heif', 'image/svg+xml', 'application/pdf', 'application/dxf'].includes(mimeType)) return response.status(400).json({ success: false, code: 'UNSUPPORTED_PLAN', message: 'Upload a supported floor-plan image, PDF, or DXF.' });
+  const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId, fileName }, authReq.ultidaUser!.id);
   if (job.status === 'unavailable') return response.status(503).json({ success: false, code: job.code, message: job.reason });
   if (job.status === 'not_found') return response.status(404).json({ success: false, code: 'PLAN_SOURCE_NOT_FOUND', message: job.reason });
   const dispatch = job.status === 'queued' ? await dispatchPlanAnalysisJob(process.env, job.jobId) : null;
@@ -687,6 +687,19 @@ app.get('/api/projects/:projectId/scenes/:sceneVersionId/production-snapshot', r
     return response.json({ success: true, cutlist, review, source: { projectId: String(request.params.projectId), sceneVersionId: String(request.params.sceneVersionId) } });
   } catch (err: any) {
     return response.status(err?.status ?? 422).json({ success: false, code: err?.code ?? 'PRODUCTION_SNAPSHOT_FAILED', message: err?.message ?? 'The approved scene could not produce an authoritative manufacturing snapshot.' });
+  }
+});
+
+app.get('/api/projects/:projectId/scenes/:sceneVersionId/production/material-requirements', requireProjectUser, async (request, response) => {
+  try {
+    const snapshot = await readApprovedProductionScene(request);
+    return response.set('Cache-Control', 'private, no-store').json({ success: true, requirements: buildMaterialRequirements(snapshot) });
+  } catch (error) {
+    const detail = error as { status?: number; code?: string; message?: string };
+    return response.status(detail.status ?? 422).json({
+      success: false, code: detail.code ?? 'MATERIAL_REQUIREMENTS_UNAVAILABLE',
+      message: detail.message ?? 'The material requirements could not be calculated.',
+    });
   }
 });
 
@@ -1341,6 +1354,10 @@ app.post('/api/projects/:projectId/renders', requireProjectUser, async (request,
   const options = typeof request.body?.options === 'object' && request.body.options ? request.body.options as Record<string, unknown> : {};
   if (!sceneVersionId) return response.status(400).json({ success: false, code: 'SCENE_REQUIRED', message: 'sceneVersionId is required.' });
   const operation = ['generate', 'restage', 'material-swap', 'remove-object', 'relight', 'enhance'].includes(String(options.operation)) ? String(options.operation) : 'generate';
+  const previewOnly = options.previewOnly === true;
+  if (previewOnly && operation !== 'generate') return response.status(422).json({
+    success: false, code: 'PREVIEW_REQUIRES_SAVED_DESIGN', message: 'Save the design change first, then create a preview of the saved scene.',
+  });
   const targetModuleId = typeof options.targetModuleId === 'string' ? options.targetModuleId : '';
   const targetComponentId = typeof options.targetComponentId === 'string' ? options.targetComponentId : '';
   const targetMaterialId = typeof options.targetMaterialId === 'string' ? options.targetMaterialId : '';
@@ -1387,7 +1404,7 @@ app.post('/api/projects/:projectId/renders', requireProjectUser, async (request,
     providerPreference: ['cloudflare']
   });
   if (!parsed.success) return response.status(400).json({ success: false, code: 'INVALID_RENDER_REQUEST', message: 'Select a persisted room before requesting a scene render.', issues: parsed.error.issues });
-  const result = await createVisualJob(process.env, gateway, parsed.data, authReq.ultidaUser?.id, getRequestSupabaseClient(request));
+  const result = await createVisualJob(process.env, gateway, parsed.data, authReq.ultidaUser?.id, getRequestSupabaseClient(request), previewOnly);
   const success = result.status === 'succeeded' || result.status === 'queued';
   return response.status(success ? 201 : 422).json({ success, result });
 });
@@ -1409,8 +1426,8 @@ app.post('/api/projects/:projectId/floor-plans', requireProjectUser, (request, r
 app.post('/api/projects/:projectId/floor-plans/initiate', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const projectId = String(request.params.projectId);
-  const { fileName, mimeType, fileSize } = request.body ?? {};
-  if (!fileName || !Number.isFinite(fileSize) || fileSize <= 0) {
+  const { fileName, fileSize } = request.body ?? {};
+  if (typeof fileName !== 'string' || !fileName.trim() || !Number.isFinite(fileSize) || fileSize <= 0) {
     return response.status(400).json({ success: false, code: 'INVALID_INITIATE_PAYLOAD', message: 'projectId and fileName are required.' });
   }
   if (fileSize > 25 * 1024 * 1024) return response.status(413).json({ success: false, code: 'PLAN_TOO_LARGE', message: 'Floor plans must be 25 MB or smaller.' });
@@ -1419,21 +1436,20 @@ app.post('/api/projects/:projectId/floor-plans/initiate', requireProjectUser, as
   // receive from site teams. Every raster source is normalized to a PNG inside
   // the job before it reaches a vision provider, so the provider never has to
   // guess from a browser filename or an exotic camera encoding.
-  const allowedExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.avif', '.heic', '.heif', '.svg', '.pdf'];
   const mimeByExtension: Record<string, string> = {
     '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
     '.gif': 'image/gif', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff',
     '.avif': 'image/avif', '.heic': 'image/heic', '.heif': 'image/heif', '.svg': 'image/svg+xml',
-    '.pdf': 'application/pdf',
+    '.pdf': 'application/pdf', '.dxf': 'application/dxf',
   };
   // File.type is not reliably populated by every browser/Windows file picker.
   // Extension validation remains explicit; normalize the stored MIME from it.
   const normalizedMimeType = mimeByExtension[ext];
-  if (!allowedExts.includes(ext) || !normalizedMimeType) {
+  if (!normalizedMimeType) {
     return response.status(415).json({
       success: false,
       code: 'UNSUPPORTED_FORMAT',
-      message: ext === '.dwg' ? 'DWG requires verified server-side conversion and is not supported yet.' : 'Supported formats: PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, HEIC/HEIF, SVG, and PDF.'
+      message: ext === '.dwg' ? 'DWG requires verified server-side conversion and is not supported yet.' : 'Supported formats: PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, HEIC/HEIF, SVG, PDF, and ASCII DXF.'
     });
   }
   const organizationId = authReq.ultidaUser!.organizationId;
@@ -1519,7 +1535,7 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
       '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
       '.gif': 'image/gif', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff',
       '.avif': 'image/avif', '.heic': 'image/heic', '.heif': 'image/heif', '.svg': 'image/svg+xml',
-      '.pdf': 'application/pdf',
+      '.pdf': 'application/pdf', '.dxf': 'application/dxf',
     };
     const ext = String(fileName).slice(String(fileName).lastIndexOf('.')).toLowerCase();
     const normalizedMimeType = mimeByExtension[ext];
@@ -1534,14 +1550,18 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
       metadata: { originalName: fileName, size: verified.data.size, pageNumber },
       created_by: userId
     };
-    const inserted = await client.from('project_assets').insert(assetPayload).select('id').single();
+    const inserted = await client.from('project_assets').insert(assetPayload).select('id,metadata').single();
     const asset = inserted.error?.code === '23505'
-      ? await client.from('project_assets').select('id').eq('id', assetId)
+      ? await client.from('project_assets').select('id,metadata').eq('id', assetId)
         .eq('project_id', projectId).eq('organization_id', organizationId)
         .eq('storage_path', storagePath).eq('kind', 'floor_plan').eq('mime_type', normalizedMimeType).single()
       : inserted;
     if (asset.error || !asset.data) {
       return response.status(500).json({ success: false, code: 'ASSET_RECORD_FAILED', message: 'The uploaded plan could not be registered.' });
+    }
+    if (inserted.error?.code === '23505' && normalizedMimeType === 'application/pdf'
+      && Number(asset.data.metadata?.pageNumber ?? 1) !== pageNumber) {
+      return response.status(409).json({ success: false, code: 'PLAN_SHEET_CHANGED', message: 'Attach the newly selected sheet before analysing it.' });
     }
     // Guided Plan Tracer is a first-class recovery path, not a fake AI result.
     // It preserves the immutable source asset and lets the designer produce
@@ -1561,7 +1581,7 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
         : [];
     }) : [];
     const safeAnalysisMode = requestedAnalysisMode;
-    const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId: asset.data.id, fileName, mimeType: normalizedMimeType, analysisMode: safeAnalysisMode, analysisGuides: sanitizedGuides, idempotencyKey: `plan:${projectId}:${asset.data.id}` }, userId);
+    const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId: asset.data.id, fileName, analysisMode: safeAnalysisMode, analysisGuides: sanitizedGuides }, userId);
     if (job.status === 'failed' || job.status === 'unavailable' || job.status === 'not_found') {
       const reason = 'reason' in job && typeof job.reason === 'string' ? job.reason : 'The file was stored, but analysis could not be queued.';
       return response.status(503).json({
@@ -1765,19 +1785,73 @@ app.post('/api/projects/:projectId/aura/chat', requireProjectUser, async (reques
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const message = typeof request.body?.message === 'string' ? request.body.message.trim().slice(0, 1200) : '';
   if (!message) return response.status(400).json({ success: false, code: 'AURA_MESSAGE_REQUIRED', message: 'Tell AURA what you want to inspect or propose.' });
+  const roomCommand = /^(prepare (?:a )?render|material requirements) for (.+?)\??$/i.exec(message);
+  if (roomCommand) {
+    const projectId = String(request.params.projectId);
+    const client = getRequestSupabaseClient(request);
+    const designs = await client.from('scene_versions').select('id,scene').eq('project_id', projectId)
+      .in('status', ['approved', 'locked']).order('created_at', { ascending: false }).limit(30);
+    if (designs.error) return response.status(503).json({ success: false, message: 'Approved project designs could not be loaded.' });
+    const roomName = roomCommand[2].trim().toLowerCase();
+    const matches = new Map<string, { sceneVersionId: string; roomName: string; roomId: string; scene: SceneV1 }>();
+    for (const row of designs.data ?? []) {
+      const scene = SceneV1Schema.safeParse(row.scene);
+      if (!scene.success) continue;
+      for (const room of scene.data.rooms) {
+        if (room.name.toLowerCase() === roomName || room.id.toLowerCase() === roomName) {
+          if (!matches.has(room.id)) matches.set(room.id, { sceneVersionId: row.id, roomId: room.id, roomName: room.name, scene: scene.data });
+        }
+      }
+    }
+    if (matches.size !== 1) return response.json({
+      success: true, message: matches.size ? 'More than one approved room has that name. Use the exact room ID.'
+        : 'No approved design matches that room. Check the room name and approve its saved 3D design.',
+    });
+    const match = [...matches.values()][0];
+    try {
+      if (roomCommand[1].toLowerCase() === 'material requirements') {
+        if (match.scene.rooms.length !== 1) return response.json({
+          success: true, message: 'This revision contains multiple rooms. Open Production to see the requirements for the full revision.',
+        });
+        const requirements = buildMaterialRequirements(buildProductionSnapshot(match.scene, undefined, IndianModularCatalog));
+        const lines = requirements.sheets.map(stock => `${stock.code} (${stock.kind}, ${stock.thicknessMm} mm): ${stock.nestedSheets} sheets · cabinet IDs ${stock.moduleIds.join(', ')}`);
+        if (requirements.unresolvedFacePanelIds.length) lines.push(`${requirements.unresolvedFacePanelIds.length} panels still need face assignments.`);
+        lines.push(...requirements.warnings);
+        return response.json({ success: true, message: [`${match.roomName} · revision ${match.sceneVersionId.slice(0, 8)} · before purchasing allowance`, ...lines].join('\n') });
+      }
+      const render = await exportSavedRenderPrompt(client, VisualProposalRequestSchema.parse({
+        projectId, roomId: match.roomId, sceneVersionId: match.sceneVersionId,
+        operation: 'generate', style: 'Neutral studio lighting', quality: 'review',
+        structuredPrompt: 'Compile from the saved scene.',
+        sourceAssets: [`scene:${match.sceneVersionId}`], referenceAssets: [], masks: [],
+      }));
+      return response.json({
+        success: true, message: `Ready to save a 3D preview for ${match.roomName} · revision ${match.sceneVersionId.slice(0, 8)}.`,
+        renderDraft: { projectId, sceneVersionId: match.sceneVersionId, roomId: match.roomId, cameraId: render.cameraId },
+        renderPrompt: render.prompt,
+      });
+    } catch (error) {
+      return response.status(422).json({ success: false, message: error instanceof Error ? error.message : 'This room could not be prepared.' });
+    }
+  }
   const lowered = message.toLowerCase();
   const plan = planAuraMessage(message);
   const tools = listAuraTools().filter((tool) => tool.capability !== 'not_enabled');
   const matches = tools.filter((tool) => [tool.id, tool.label, tool.description].some((value) => lowered.includes(value.toLowerCase().split(' ')[0])));
   const suggested = matches.length ? matches : tools.filter((tool) => tool.group === (lowered.includes('kitchen') || lowered.includes('wardrobe') || lowered.includes('tv') ? 'scene' : lowered.includes('laminate') || lowered.includes('render') ? 'visual' : 'scene'));
   const memory = await getRequestSupabaseClient(request).from('studio_design_decisions').select('decision_type,decision,subject,created_at').eq('organization_id', authReq.ultidaUser!.organizationId).eq('project_id', String(request.params.projectId)).order('created_at', { ascending: false }).limit(20);
-  const scene = await getRequestSupabaseClient(request).from('scene_versions').select('id,status').eq('project_id', String(request.params.projectId)).in('status', ['approved', 'locked']).order('created_at', { ascending: false }).limit(1).maybeSingle();
+  const scene = await getRequestSupabaseClient(request).from('scene_versions').select('id,scene').eq('project_id', String(request.params.projectId)).in('status', ['approved', 'locked']).order('created_at', { ascending: false }).limit(1).maybeSingle();
   // Never hand the client a next action that the current deployment marks as
   // unavailable. The intent parser may identify a future capability, but the
   // chat response must offer only an enabled recovery path.
   const selected = (plan.tool?.capability === 'preview' ? plan.tool : null) ?? suggested[0] ?? null;
   const sceneVersionId = scene.data?.id ?? null;
-  return response.json({ success: true, message: plan.intent === 'unknown' ? plan.clarification : `I understand this as: ${plan.summary} Nothing will change until you review and approve a proposal.`, plan, tools: suggested.map((tool) => ({ id: tool.id, label: tool.label, mode: tool.mode, requires: tool.requires })), memory: { decisions: memory.error ? [] : (memory.data ?? []), usedForRanking: !memory.error }, next: selected && sceneVersionId ? { method: 'POST', path: `/api/aura/tools/${selected.id}/preview`, body: { projectId: request.params.projectId, sceneVersionId, roomId: 'living', widthMm: selected.id === 'place_modular_kitchen' ? 3000 : 1800, laminate: 'Cubex Neutral Sand' } } : null, safety: { geometryAuthority: 'scene.v1', requiresApproval: true, rollback: true }, recovery: sceneVersionId ? undefined : 'Approve a scene version before asking AURA to prepare a proposal.' });
+  const rooms = scene.data?.scene?.rooms;
+  const roomId = Array.isArray(rooms) && rooms.length === 1 ? rooms[0]?.id : undefined;
+  const next = selected && selected.id !== 'place_modular_kitchen' && sceneVersionId && roomId
+    ? { method: 'POST', path: `/api/aura/tools/${selected.id}/preview`, body: { projectId: request.params.projectId, sceneVersionId, roomId } }
+    : null;
+  return response.json({ success: true, message: plan.intent === 'unknown' ? plan.clarification : `I understand this as: ${plan.summary} Review the proposal before applying changes.`, plan, tools: suggested.map((tool) => ({ id: tool.id, label: tool.label, mode: tool.mode, requires: tool.requires })), memory: { decisions: memory.error ? [] : (memory.data ?? []), usedForRanking: !memory.error }, next, safety: { geometryAuthority: 'scene.v1', requiresApproval: true, rollback: true }, recovery: selected?.id === 'place_modular_kitchen' ? 'Open the measured kitchen workspace and enter the wall run and verified aisle.' : sceneVersionId ? undefined : 'Approve a scene version before asking AURA to prepare a proposal.' });
 });
 
 app.get('/api/studio/calendar', requireStudioUser, async (request, response) => {
@@ -2357,9 +2431,18 @@ app.get('/api/projects/:projectId/module-instances', requireProjectUser, async (
   return response.json({ success: true, modules: data ?? [] });
 });
 
+async function saveRoomModule(actorId: string, row: Record<string, unknown>, neighbours: Array<{ id: string; updated_at: string }>, expectedUpdatedAt: string | null = null) {
+  const client = getServerSupabaseClient();
+  if (!client) return { data: null, error: { code: 'ROOM_MODULE_SAVE_UNAVAILABLE', message: 'Secure room saving is temporarily unavailable.' } };
+  return client.rpc('save_room_module_atomic', {
+    p_actor: actorId, p_module: row, p_expected_updated_at: expectedUpdatedAt,
+    p_expected_neighbours: Object.fromEntries(neighbours.map(module => [module.id, module.updated_at])),
+  });
+}
+
 app.post('/api/projects/:projectId/module-instances', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
-  const { spaceId, layoutId, templateId, category, label, config, position } = request.body ?? {};
+  const { spaceId, layoutId, templateId, category, label, config, position, requiredFurnitureKey, requestId } = request.body ?? {};
   if (typeof spaceId !== 'string' || typeof templateId !== 'string' || typeof category !== 'string' || !config || !position) {
     return response.status(400).json({ success: false, code: 'INVALID_MODULE_INSTANCE', message: 'spaceId, templateId, category, config and an anchored position are required.' });
   }
@@ -2367,6 +2450,21 @@ app.post('/api/projects/:projectId/module-instances', requireProjectUser, async 
     return response.status(422).json({ success: false, code: 'MODULE_DIMENSIONS_INVALID', message: 'Module width, depth, and height must be positive millimetre values.' });
   }
   const client = getRequestSupabaseClient(request);
+  if (requestId !== undefined && (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId))) {
+    return response.status(400).json({ success: false, code: 'INVALID_PLACEMENT_REQUEST_ID', message: 'The placement request ID must be a UUID.' });
+  }
+  const placementFingerprint = createHash('sha256').update(JSON.stringify([spaceId, layoutId, templateId, category, label, config, position, requiredFurnitureKey])).digest('hex');
+  const findRetriedPlacement = () => client.from('module_instances').select('*')
+    .eq('id', requestId).eq('project_id', request.params.projectId).eq('space_id', spaceId)
+    .eq('created_by', authReq.ultidaUser!.id).maybeSingle();
+  if (requestId) {
+    const existing = await findRetriedPlacement();
+    if (existing.error) return response.status(503).json({ success: false, code: 'PLACEMENT_RETRY_LOOKUP_FAILED', message: 'The previous placement could not be checked. Retry in a moment.' });
+    if (existing.data?.validation_json?.placementFingerprint === placementFingerprint) {
+      return response.json({ success: true, module: existing.data, sceneRecompileRequired: true });
+    }
+    if (existing.data) return response.status(409).json({ success: false, code: 'PLACEMENT_REQUEST_REUSED', message: 'The placement request ID is already in use. Start a new placement.' });
+  }
   const space = await client.from('spaces').select('id,space_id,project_id,organization_id,floor_plan_version_id').eq('id', spaceId).eq('project_id', request.params.projectId).single();
   if (space.error || !space.data) return response.status(404).json({ success: false, code: 'SPACE_NOT_FOUND', message: 'The selected room does not belong to this project.' });
   const activePlan = await client.from('floor_plan_versions').select('id,canonical_model').eq('project_id', request.params.projectId).eq('active_version', true).eq('status', 'approved').maybeSingle();
@@ -2378,7 +2476,7 @@ app.post('/api/projects/:projectId/module-instances', requireProjectUser, async 
   if (!resolvedAnchor.ok) return response.status(422).json({ success: false, code: resolvedAnchor.code, message: resolvedAnchor.message });
   const existingOnWall = await client.from('module_instances').select('*').eq('project_id', request.params.projectId).eq('space_id', spaceId).in('status', ['validated', 'approved']);
   if (existingOnWall.error) return response.status(500).json({ success: false, code: 'MODULE_COLLISION_LOOKUP_FAILED', message: existingOnWall.error.message });
-  const clearance = prepareModulePlacement({ id: crypto.randomUUID(), space_id: spaceId, template_id: templateId, category, config_json: config, position_json: resolvedAnchor.anchor }, plan.data, space.data.space_id, existingOnWall.data ?? []);
+  const clearance = prepareModulePlacement({ id: requestId ?? crypto.randomUUID(), space_id: spaceId, template_id: templateId, category, config_json: config, position_json: resolvedAnchor.anchor }, plan.data, space.data.space_id, existingOnWall.data ?? []);
   if (!clearance.ok) return response.status(422).json({ success: false, code: clearance.code, message: clearance.message });
   let resolvedLayoutId = typeof layoutId === 'string' ? layoutId : null;
   if (resolvedLayoutId) {
@@ -2403,13 +2501,20 @@ app.post('/api/projects/:projectId/module-instances', requireProjectUser, async 
     config_json: { ...config, spaceId, floorPlanVersionId: activePlan.data.id },
     position_json: resolvedAnchor.anchor,
     status: 'validated',
-    validation_json: { partCount: clearance.partCount, sceneRecompileRequired: true },
-    created_by: authReq.ultidaUser!.id,
+    validation_json: { partCount: clearance.partCount, sceneRecompileRequired: true, placementFingerprint },
+    requiredFurnitureKey: ['kitchen_base', 'tv_unit', 'wardrobe', 'crockery_unit', 'study_unit', 'pooja_unit', 'bed', 'utility_unit', 'storage_unit'].includes(requiredFurnitureKey)
+      ? requiredFurnitureKey : undefined,
   };
-  const invalidationError = await invalidateModuleOutputs(client, String(request.params.projectId));
-  if (invalidationError) return response.status(503).json({ success: false, code: 'MODULE_OUTPUT_INVALIDATION_FAILED', message: invalidationError });
-  const created = await client.from('module_instances').insert(row).select('*').single();
-  if (created.error) return response.status(500).json({ success: false, code: 'MODULE_INSTANCE_CREATE_FAILED', message: created.error.message });
+  const created = await saveRoomModule(authReq.ultidaUser!.id, row, existingOnWall.data ?? []);
+  if (requestId && ['40001', '23505'].includes(created.error?.code ?? '')) {
+    const retried = await findRetriedPlacement();
+    if (retried.data?.validation_json?.placementFingerprint === placementFingerprint) {
+      return response.json({ success: true, module: retried.data, sceneRecompileRequired: true });
+    }
+  }
+  if (created.error?.code === '42501') return response.status(403).json({ success: false, code: 'ROOM_MODULE_WRITE_DENIED', message: 'Your studio role cannot place furniture in this project.' });
+  if (created.error?.code === '40001') return response.status(409).json({ success: false, code: 'ROOM_DESIGN_CHANGED', message: 'The room changed while you were placing furniture. Review the latest room and try again.' });
+  if (created.error || !created.data) return response.status(503).json({ success: false, code: 'MODULE_INSTANCE_CREATE_FAILED', message: 'The placement could not be saved. Retry in a moment.' });
   return response.status(201).json({ success: true, module: created.data, sceneRecompileRequired: true });
 });
 
@@ -2421,7 +2526,9 @@ app.patch('/api/projects/:projectId/module-instances/:moduleId', requireProjectU
   const current = await client.from('module_instances').select('*').eq('id', request.params.moduleId).eq('project_id', projectId).maybeSingle();
   if (current.error) return response.status(500).json({ success: false, code: 'MODULE_READ_FAILED', message: 'Unable to load the module.' });
   if (!current.data) return response.status(404).json({ success: false, code: 'MODULE_NOT_FOUND', message: 'Module not found in this project.' });
-  if (Date.parse(current.data.updated_at) !== Date.parse(parsed.data.expectedUpdatedAt)) return response.status(409).json({ success: false, code: 'MODULE_EDIT_STALE', message: 'This module changed. Reload it before saving another edit.' });
+  if (current.data.updated_at !== parsed.data.expectedUpdatedAt) return response.status(409).json({
+    success: false, code: 'MODULE_EDIT_STALE', message: 'Another editor saved changes to this unit.', current: current.data,
+  });
   const space = await client.from('spaces').select('id,space_id,floor_plan_version_id').eq('id', current.data.space_id).eq('project_id', projectId).maybeSingle();
   const activePlan = await client.from('floor_plan_versions').select('id,canonical_model').eq('project_id', projectId).eq('active_version', true).eq('status', 'approved').maybeSingle();
   if (space.error || activePlan.error) return response.status(500).json({ success: false, code: 'MODULE_LINEAGE_READ_FAILED', message: 'Unable to verify the current room and plan.' });
@@ -2441,15 +2548,19 @@ app.patch('/api/projects/:projectId/module-instances/:moduleId', requireProjectU
   if (!edit.ok) return response.status(422).json({ success: false, code: edit.code, message: edit.message });
   const actorId = (request as import('./api-auth.js').AuthenticatedRequest).ultidaUser!.id;
   const updatedAt = new Date(Math.max(Date.now(), Date.parse(current.data.updated_at) + 1)).toISOString();
-  const invalidationError = await invalidateModuleOutputs(client, projectId);
-  if (invalidationError) return response.status(503).json({ success: false, code: 'MODULE_OUTPUT_INVALIDATION_FAILED', message: invalidationError });
-  const updated = await client.from('module_instances').update({
+  const updated = await saveRoomModule(actorId, {
+    id: current.data.id, organization_id: current.data.organization_id, project_id: projectId,
+    space_id: current.data.space_id, layout_id: current.data.layout_id,
     config_json: edit.candidate.config_json, position_json: edit.candidate.position_json,
     status: 'validated', updated_at: updatedAt,
     validation_json: { ...current.data.validation_json, lastEdit: { actorId, reason: parsed.data.reason, sourceUpdatedAt: current.data.updated_at, updatedAt, floorPlanVersionId: activePlan.data.id }, partCount: edit.partCount, sceneRecompileRequired: true },
-  }).eq('id', current.data.id).eq('project_id', projectId).eq('updated_at', current.data.updated_at).select('*').maybeSingle();
-  if (updated.error) return response.status(500).json({ success: false, code: 'MODULE_EDIT_FAILED', message: 'The module could not be saved.' });
-  if (!updated.data) return response.status(409).json({ success: false, code: 'MODULE_EDIT_STALE', message: 'Another edit was saved first. Reload the module.' });
+  }, neighbours.data ?? [], current.data.updated_at);
+  if (updated.error?.code === '42501') return response.status(403).json({ success: false, code: 'ROOM_MODULE_WRITE_DENIED', message: 'Your studio role cannot edit saved furniture in this project.' });
+  if (updated.error?.code === '40001') {
+    const latest = await client.from('module_instances').select('*').eq('id', current.data.id).eq('project_id', projectId).maybeSingle();
+    return response.status(409).json({ success: false, code: 'MODULE_EDIT_STALE', message: 'Another editor changed this room.', current: latest.data });
+  }
+  if (updated.error || !updated.data) return response.status(503).json({ success: false, code: 'MODULE_EDIT_FAILED', message: 'The module could not be saved. Retry in a moment.' });
   return response.json({ success: true, module: updated.data, sceneRecompileRequired: true });
 });
 

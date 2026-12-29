@@ -1,5 +1,6 @@
 import { deflateRawSync } from 'node:zlib';
 import type { CutlistPart, EdgeBandingSummary, NestingSheet, ProductionSnapshotV1 } from './index.js';
+import { buildMaterialRequirements } from './material-requirements.js';
 import { calculateEdgeBandingSummary, nestPanels2D, productionLabelPayload, nestLaminateFaces } from './index.js';
 import type { DrawingCutlistAnalysisResult } from './drawing-cutlist-analyzer.js';
 
@@ -377,30 +378,15 @@ export function generateProductionWorkbookXlsx(snapshot: ProductionSnapshotV1, o
   const laminate = nestLaminateFaces(snapshot);
   const nestedById = new Map(nesting.updatedParts.map((part) => [part.partInstanceId ?? part.id, part]));
   const edgeBanding: EdgeBandingSummary[] = calculateEdgeBandingSummary(snapshot.parts);
-  const boardGroups = new Map<string, { materialCode: string; thicknessMm: number; panelAreaSqm: number; sheets: NestingSheet[] }>();
-  for (const part of snapshot.parts) {
-    const key = `${part.materialCode}::${part.thicknessMm}`;
-    const group = boardGroups.get(key) ?? { materialCode: part.materialCode, thicknessMm: part.thicknessMm, panelAreaSqm: 0, sheets: [] };
-    group.panelAreaSqm += part.lengthMm * part.widthMm / 1_000_000;
-    boardGroups.set(key, group);
-  }
-  for (const sheet of nesting.sheets) {
-    const group = boardGroups.get(`${sheet.materialCode}::${sheet.thicknessMm}`);
-    group?.sheets.push(sheet);
-  }
-  const boardRequirements = [...boardGroups.values()].sort((a, b) => a.materialCode.localeCompare(b.materialCode) || a.thicknessMm - b.thicknessMm).map((group) => {
-    const stockAreaSqm = group.sheets.reduce((sum, sheet) => sum + sheet.sheetWidthMm * sheet.sheetHeightMm / 1_000_000, 0);
-    const utilization = stockAreaSqm > 0 ? Math.round(group.panelAreaSqm / stockAreaSqm * 1000) / 10 : 0;
-    const stock = group.sheets[0];
-    const nestedIds = new Set(nesting.updatedParts.filter((part) => part.materialCode === group.materialCode && part.thicknessMm === group.thicknessMm && part.sheetId).map((part) => part.partInstanceId ?? part.id));
-    const unplacedIds = snapshot.parts.filter((part) => part.materialCode === group.materialCode && part.thicknessMm === group.thicknessMm && !nestedIds.has(part.partInstanceId ?? part.id)).map((part) => part.partInstanceId ?? part.id);
+  const requirements = buildMaterialRequirements(snapshot, nesting, laminate);
+  const boardRequirements = requirements.sheets.filter(row => row.kind !== 'loose-laminate').map(row => {
+    const stockAreaSqm = row.widthMm * row.lengthMm * row.nestedSheets / 1_000_000;
+    const utilization = Math.round(row.usedAreaSqm / stockAreaSqm * 1000) / 10;
     return [
-      group.materialCode, group.thicknessMm, stock?.sheetWidthMm ?? snapshot.fabricationRules.sheetWidthMm,
-      stock?.sheetHeightMm ?? snapshot.fabricationRules.sheetHeightMm, group.sheets.length,
-      Math.round(group.panelAreaSqm * 1000) / 1000, Math.round(stockAreaSqm * 1000) / 1000,
-      utilization, Math.round((100 - utilization) * 10) / 10,
-      unplacedIds.length, unplacedIds.join('; ') || '-',
-      group.sheets.map((sheet) => sheet.sheetId).join('; ') || 'UNNESTED', snapshot.sceneVersion,
+      row.code, row.thicknessMm, row.widthMm, row.lengthMm, row.nestedSheets, row.usedAreaSqm,
+      Math.round(stockAreaSqm * 1000) / 1000, utilization, Math.round((100 - utilization) * 10) / 10,
+      0, '-', row.sheetIds.join('; '), requirements.sceneVersionId, row.kind, row.faceA, row.faceB,
+      row.panelIds.join('; '), row.moduleIds.join('; '),
     ] as CellValue[];
   });
   const nestingPlacements = nesting.sheets.flatMap((sheet) => sheet.placedPanels.map((panel) => [
@@ -446,15 +432,18 @@ export function generateProductionWorkbookXlsx(snapshot: ProductionSnapshotV1, o
     { name: 'Materials', freezeRows: 1, widths: [30, 18, 18, 24], rows: materialSummary(snapshot) },
     {
       name: 'Board requirements', freezeRows: 1, widths: [30, 16, 18, 18, 18, 22, 22, 18, 16, 18, 44, 56, 24], rows: [
-        ['Substrate code', 'Thickness (mm)', 'Stock width (mm)', 'Stock length (mm)', 'Sheets required', 'Net panel area (m²)', 'Stock area (m²)', 'Utilization (%)', 'Waste (%)', 'Unplaced count', 'Unplaced component IDs', 'Sheet IDs', 'Scene revision'],
+        ['Substrate code', 'Thickness (mm)', 'Stock width (mm)', 'Stock length (mm)', 'Sheets required', 'Net panel area (m²)', 'Stock area (m²)', 'Utilization (%)', 'Waste (%)', 'Unplaced count', 'Unplaced component IDs', 'Sheet IDs', 'Scene revision', 'Stock type', 'Face A', 'Face B', 'Panel IDs', 'Cabinet IDs'],
         ...boardRequirements,
       ],
     },
     {
       name: 'Laminate requirements', rows: [
-        ['Finish', 'Sheet ID', 'Thickness mm', 'Stock X mm', 'Stock Y mm', 'Utilization %', 'Source scene'],
-        ...laminate.sheets.map(s => [s.materialCode, s.sheetId, s.thicknessMm, s.sheetWidthMm, s.sheetHeightMm, s.utilizationPercentage, snapshot.sceneVersion]),
-        ...laminate.unresolvedPartIds.map(id => ['UNASSIGNED', id, 'Assign face A/B; no quantity inferred']),
+        ['Finish', 'Sheets required', 'Thickness mm', 'Stock X mm', 'Stock Y mm', 'Demand area (m²)', 'Source scene', 'Sheet IDs', 'Panel IDs', 'Cabinet IDs'],
+        ...requirements.sheets.filter(row => row.kind === 'loose-laminate').map(row => [
+          row.code, row.nestedSheets, row.thicknessMm, row.widthMm, row.lengthMm, row.usedAreaSqm,
+          requirements.sceneVersionId, row.sheetIds.join('; '), row.panelIds.join('; '), row.moduleIds.join('; '),
+        ]),
+        ...laminate.unresolvedPartIds.map(id => ['UNASSIGNED', '', '', '', '', '', requirements.sceneVersionId, '', id]),
       ],
     },
     { name: 'Laminate placements', rows: [
@@ -495,7 +484,7 @@ export function generateProductionWorkbookXlsx(snapshot: ProductionSnapshotV1, o
         ['Scene state', ['approved', 'locked'].includes(snapshot.status) ? 'PASS' : 'REVIEW REQUIRED', `Snapshot status: ${snapshot.status}`],
         ['Physical part identities', snapshot.parts.every((part) => Boolean(part.partInstanceId && part.sourcePartId)) ? 'PASS' : 'FAIL', 'Every panel label is a stable scene component ID.'],
         ['Nesting reconciliation', nesting.updatedParts.every((part) => Boolean(part.sheetId && part.placedPos)) ? 'PASS' : 'FAIL', `${nesting.sheets.length} deterministic stock sheets generated using ${snapshot.fabricationRules.kerfMm}mm kerf and ${snapshot.fabricationRules.trimMm}mm trim. Stock utilization ${overallBoardUtilization}%.`],
-        ['Laminate requirements', 'NOT IN SNAPSHOT', 'Face laminate, supplier stock, and inventory are not represented by this production snapshot. No laminate quantities are asserted.'],
+        ['Laminate requirements', laminate.complete ? 'CALCULATED' : 'REVIEW REQUIRED', laminate.complete ? 'Loose sheets follow assigned face stock and grain. Prelaminated stock is counted in Board requirements.' : `Assign faces for ${laminate.unresolvedPartIds.length} panels before relying on the laminate totals.`],
         ['Warnings', snapshot.warnings.length ? 'REVIEW REQUIRED' : 'PASS', snapshot.warnings.length ? snapshot.warnings.join(' | ') : 'No non-sheet production warnings.'],
         ['CNC machining', 'NOT IN SNAPSHOT', 'This scene snapshot does not carry per-panel drilling, hinge-cup, groove, or connector coordinates. Do not treat this workbook as a CNC program.'],
         ['Measurement authority', 'INFO', 'Use approved measured scene geometry only. This workbook does not infer dimensions from renders or reference images.'],

@@ -4,10 +4,13 @@ import { resolve } from 'node:path';
 import { chromium } from '@playwright/test';
 import { PDFDocument } from 'pdf-lib';
 import { createServer } from 'vite';
+import sharp from 'sharp';
 
 test('previews the chosen PDF sheet in Chromium without a remote converter', async () => {
   const pdf = await PDFDocument.create();
-  pdf.addPage([400, 300]);
+  const scan = await sharp(Buffer.from('<svg width="4200" height="4200" xmlns="http://www.w3.org/2000/svg"><rect width="4200" height="4200" fill="white"/><rect width="2100" height="2100" fill="black"/></svg>')).jpeg().toBuffer();
+  const scanImage = await pdf.embedJpg(scan);
+  pdf.addPage([400, 300]).drawImage(scanImage, { x: 0, y: 0, width: 400, height: 300 });
   pdf.addPage([300, 400]).drawRectangle({ x: 30, y: 30, width: 240, height: 340, borderWidth: 5 });
   const bytes = Array.from(await pdf.save());
   const vite = await createServer({
@@ -30,9 +33,14 @@ test('previews the chosen PDF sheet in Chromium without a remote converter', asy
       const initial = await previewPdfPlan(pdfFile, null);
       const selected = await previewPdfPlan(pdfFile, 2);
       const image = await createImageBitmap(selected.image);
-      return { count: initial.count, requiresSelection: initial.image === null, width: image.width, height: image.height };
+      const scanned = await previewPdfPlan(pdfFile, 1);
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+      context.drawImage(await createImageBitmap(scanned.image), 0, 0);
+      return { count: initial.count, requiresSelection: initial.image === null, width: image.width, height: image.height,
+        scanRetained: context.getImageData(25, 25, 1, 1).data[0] < 32 };
     }, bytes);
-    assert.deepEqual(result, { count: 2, requiresSelection: true, width: 750, height: 1000 });
+    assert.deepEqual(result, { count: 2, requiresSelection: true, width: 750, height: 1000, scanRetained: true });
   } finally {
     await browser?.close();
     await vite.close();

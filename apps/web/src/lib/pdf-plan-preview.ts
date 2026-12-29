@@ -3,7 +3,7 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 export async function previewPdfPlan(file: File, sheet: number | null) {
   const { getDocument, GlobalWorkerOptions } = await import('pdfjs-dist');
   GlobalWorkerOptions.workerSrc = workerUrl;
-  const task = getDocument({ data: new Uint8Array(await file.arrayBuffer()), maxImageSize: 16_000_000 });
+  const task = getDocument({ data: new Uint8Array(await file.arrayBuffer()), canvasMaxAreaInBytes: 32 * 1024 * 1024 });
   try {
     const pdf = await task.promise;
     if (sheet === null && pdf.numPages > 1) return { count: pdf.numPages, image: null };
