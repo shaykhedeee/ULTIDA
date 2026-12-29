@@ -403,13 +403,13 @@ export function registerPipelineRoutes(
     }
 
     const [spacesRes, scenesRes, plansRes, assetsRes] = await Promise.all([
-      client.from('spaces').select('id,name,room_type,ceiling_height_mm,status').eq('project_id', projectId),
+      client.from('spaces').select('id,space_id,name,room_type,ceiling_height_mm,status').eq('project_id', projectId),
       client.from('scene_versions').select('id,version_number,status,created_at,change_reason').eq('project_id', projectId).order('version_number', { ascending: false }).limit(10),
       client.from('floor_plan_versions').select('id,version_number,status,review_status,approved_at,created_at').eq('project_id', projectId).order('version_number', { ascending: false }).limit(10),
-      client.from('project_assets').select('id,kind,storage_path,mime_type').eq('project_id', projectId).order('created_at', { ascending: false }).limit(100),
+      client.from('project_assets').select('id,kind,storage_path,metadata,created_at').eq('project_id', projectId).order('created_at', { ascending: false }).limit(100),
     ]);
 
-    const spaces = (spacesRes.data ?? []) as Array<{ id: string; name?: string | null; room_type?: string | null; ceiling_height_mm?: number | null; status?: string | null }>;
+    const spaces = (spacesRes.data ?? []) as Array<{ id: string; space_id?: string; name?: string | null; room_type?: string | null; ceiling_height_mm?: number | null; status?: string | null }>;
     const doc = normalizePipelineDocument(
       projRes.data.delivery_records,
       projectId,
@@ -434,7 +434,15 @@ export function registerPipelineRoutes(
         ceilingHeightMm: s.ceiling_height_mm ?? 2700,
         status: s.status ?? 'pending',
       })),
-      assets: (assetsRes.data ?? []).map(asset => ({ id: asset.id, kind: asset.kind, name: asset.storage_path?.split('/').pop() ?? asset.kind })),
+      assets: (assetsRes.data ?? []).map(asset => {
+        const room = asset.kind === 'render' && typeof asset.metadata?.prompt?.roomId === 'string'
+          ? spaces.filter(space => [space.id, space.space_id].includes(asset.metadata.prompt.roomId)) : [];
+        const matched = room.length === 1 ? room[0] : null;
+        const name = asset.kind === 'render'
+          ? [matched?.name, asset.metadata?.provider === 'ultida-scene-preview' ? '3D preview' : 'Render', asset.created_at?.slice(0, 10)].filter(Boolean).join(' · ')
+          : asset.metadata?.originalName ?? asset.storage_path?.split('/').pop() ?? asset.kind;
+        return { id: asset.id, kind: asset.kind, name, roomId: matched?.id };
+      }),
       planVersions: plansRes.data ?? [],
       sceneVersions: scenesRes.data ?? [],
       pipeline: doc,

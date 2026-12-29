@@ -628,6 +628,10 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
   const [draftBase, setDraftBase] = useState<{ key: string; revision: string; values: NonNullable<typeof moduleDraft> } | null>(null);
   const [autoSaveDraft, setAutoSaveDraft] = useState<typeof moduleDraft>(null);
   const [moduleConflict, setModuleConflict] = useState<{ id: string; updated_at: string; config_json: Record<string, number>; position_json: Record<string, number> } | null>(null);
+  const moduleGesture = useRef<{
+    id: string; pointerId: number; field: 'widthMm' | 'depthMm' | 'offsetMm'; origin: Pt;
+    draft: NonNullable<typeof moduleDraft>; angle: number; limitMm: number;
+  } | null>(null);
   useEffect(() => {
     const listener = supabase?.auth.onAuthStateChange((_event, session) => {
       setDraftUserId(session?.user.id ?? null);
@@ -1367,6 +1371,64 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
     point.x = e.clientX; point.y = e.clientY;
     const local = point.matrixTransform(matrix.inverse());
     return pxToMm(local.x, local.y);
+  }
+
+  function furnitureHandle(
+    id: string, field: 'widthMm' | 'depthMm' | 'offsetMm', x: number, y: number,
+    rotationDeg: number, limitMm: number,
+  ) {
+    const label = { widthMm: 'Resize width', depthMm: 'Resize depth', offsetMm: 'Move along wall' }[field];
+    const projectValue = (event: React.PointerEvent<SVGCircleElement>, gesture: NonNullable<typeof moduleGesture.current>) => {
+      const pointer = svgPoint(event);
+      const alongAxis = (pointer.xMm - gesture.origin.xMm) * Math.cos(gesture.angle)
+        + (pointer.yMm - gesture.origin.yMm) * Math.sin(gesture.angle);
+      return Math.max(field === 'offsetMm' ? 0 : 1, Math.min(gesture.limitMm, Math.round(Number(gesture.draft[field]) + alongAxis)));
+    };
+    return <circle
+      cx={x} cy={y} r={6} fill="#fff" stroke="#1d4ed8" strokeWidth={2}
+      role="button" tabIndex={0} aria-label={label} style={{ cursor: field === 'offsetMm' ? 'move' : 'crosshair', touchAction: 'none' }}
+      onClick={event => event.stopPropagation()}
+      onKeyDown={event => {
+        event.stopPropagation();
+        if (!moduleDraft || savingModule || moduleConflict || !['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp'].includes(event.key)) return;
+        event.preventDefault();
+        const step = ['ArrowLeft', 'ArrowDown'].includes(event.key) ? -10 : 10;
+        const next = Math.max(field === 'offsetMm' ? 0 : 1, Math.min(limitMm, Number(moduleDraft[field]) + step));
+        void saveSelectedModule({ [field]: next });
+      }}
+      onPointerDown={event => {
+        event.stopPropagation();
+        if (!moduleDraft || savingModule || moduleConflict || !event.isPrimary || event.button !== 0) return;
+        event.preventDefault();
+        setAutoSaveDraft(null);
+        moduleGesture.current = {
+          id, field, pointerId: event.pointerId, origin: svgPoint(event), draft: moduleDraft,
+          angle: rotationDeg * Math.PI / 180 + (field === 'depthMm' ? Math.PI / 2 : 0),
+          limitMm,
+        };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={event => {
+        const gesture = moduleGesture.current;
+        if (gesture?.pointerId !== event.pointerId || gesture.id !== id || gesture.field !== field) return;
+        event.stopPropagation();
+        setModuleDraft({ ...gesture.draft, [field]: String(projectValue(event, gesture)) });
+      }}
+      onPointerUp={event => {
+        const gesture = moduleGesture.current;
+        if (gesture?.pointerId !== event.pointerId || gesture.id !== id || gesture.field !== field) return;
+        event.stopPropagation();
+        moduleGesture.current = null;
+        const next = projectValue(event, gesture);
+        if (next !== Number(gesture.draft[field])) void saveSelectedModule({ [field]: next });
+      }}
+      onLostPointerCapture={() => {
+        const gesture = moduleGesture.current;
+        if (gesture?.id !== id || gesture.field !== field) return;
+        setModuleDraft(gesture.draft);
+        moduleGesture.current = null;
+      }}
+    ><title>{label}</title></circle>;
   }
 
   const sel = roomMetrics.find(m => m.room.id === selectedRoom);
@@ -4076,6 +4138,7 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
                   : computeWallPlacementCoords(wall?.id ?? position.wallId ?? '', offsetMm);
                 const p = toPx(resolvedCoords);
                 const isSelected = selectedSavedModuleId === item.id;
+                const isLocalDraft = String(item.id).startsWith('local-mod-');
                 const wPx = Math.max(24, widthMm * view.scale);
                 const dPx = Math.max(18, depthMm * view.scale);
                 const wallIdx = roomWallsForLookup.findIndex(w => w.id === position.wallId);
@@ -4111,7 +4174,7 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
                       fill={isSelected ? '#1d4ed8' : '#15803d'}
                     />
                     <text x={p.x + 5} y={p.y + Math.min(14, dPx * 0.55)} fontSize="10.5" fontWeight="800" fill={isSelected ? '#1e3a8a' : '#14532d'}>
-                      {item.label} · saved
+                      {item.label} · {isLocalDraft ? 'local draft' : 'saved'}
                     </text>
                     {dPx >= 24 && (
                       <text x={p.x + 5} y={p.y + Math.min(25, dPx * 0.88)} fontSize="9.5" fontWeight="700" fill={isSelected ? '#1d4ed8' : '#166534'}>
@@ -4119,6 +4182,11 @@ export function SpacesWorkspace({ onReviewSavedRoom }: { onReviewSavedRoom?: (ro
                       </text>
                     )}
                     <title>{`${item.label}: ${widthMm} × ${depthMm} × ${heightMm} mm (Offset ${Math.round(offsetMm)} mm)`}</title>
+                    {isSelected && !isLocalDraft && wall && <>
+                      {furnitureHandle(item.id, 'widthMm', p.x + wPx, p.y + dPx / 2, resolvedCoords.rotationDeg ?? 0, Math.max(1, Math.floor(wallLen(wall) - offsetMm)))}
+                      {furnitureHandle(item.id, 'depthMm', p.x + wPx / 2, p.y + dPx, resolvedCoords.rotationDeg ?? 0, Infinity)}
+                      {furnitureHandle(item.id, 'offsetMm', p.x + wPx / 2, p.y, resolvedCoords.rotationDeg ?? 0, Math.max(0, Math.floor(wallLen(wall) - widthMm)))}
+                    </>}
                   </g>
                 );
               })}

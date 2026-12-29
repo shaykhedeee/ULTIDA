@@ -135,7 +135,7 @@ type ProjectPipelineSummary = {
   workflowStage: string;
   assignedDesigner: string;
   rooms: RoomSummary[];
-  assets?: Array<{id: string; kind: string; name: string}>;
+  assets?: Array<{id: string; kind: string; name: string; roomId?: string}>;
   pipeline: ProjectPipeline;
 };
 
@@ -1467,11 +1467,14 @@ export function PipelineWorkspace() {
               <select value={existingAssetId} onChange={event => {
                 setExistingAssetId(event.target.value);
                 if (event.target.value) {
+                  const asset = activeProject?.assets?.find(item => item.id === event.target.value);
                   setFileSourceType('uploaded_file');
                   setUploadingFile(null);
                   setDraftFileName('');
-                  if (!fileParentId && activeProject?.assets?.find(asset => asset.id === event.target.value)?.kind === 'render') {
+                  if (!fileParentId && asset?.kind === 'render') {
                     setFileCategory('3D Render');
+                    if (asset.roomId && !fileRoomId) setFileRoomId(asset.roomId);
+                    if (!fileTitle.trim()) setFileTitle(asset.name);
                   }
                 }
               }}>
