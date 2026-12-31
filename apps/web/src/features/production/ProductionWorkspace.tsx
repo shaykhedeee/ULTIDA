@@ -1,4 +1,5 @@
 import { SurfaceRecipeEditor } from './SurfaceRecipeEditor';
+import { MaterialRequirements } from './MaterialRequirements';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -2369,6 +2370,7 @@ export function ProductionWorkspace({
               </div>
 
               {sceneVersionId && parts.length > 0 && <SurfaceRecipeEditor key={sceneVersionId} projectId={projectId} sceneVersionId={sceneVersionId} parts={parts} onCreated={onSceneRevisionCreated} />}
+              {sceneApproved && sceneVersionId && <MaterialRequirements key={`${projectId}:${sceneVersionId}`} projectId={projectId} sceneVersionId={sceneVersionId} />}
               {/* Primary exports */}
               <div className="release-section">
                 <h4>Review the final document, then prepare fabrication</h4>

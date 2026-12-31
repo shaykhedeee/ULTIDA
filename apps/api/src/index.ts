@@ -1,6 +1,6 @@
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { selectProjectDossierScenes } from './project-dossier-manifest.js';
-import { nestLaminateFaces, generateNestingSheetsSvg } from '@ultida/drawing-core';
+import { buildMaterialRequirements, nestLaminateFaces, generateNestingSheetsSvg } from '@ultida/drawing-core';
 import { applyProductionReleaseAuthority, productionReviewFingerprint } from './production-release-authority.js';
 import { sceneDocumentSections } from './scene-document-sections.js';
 import { resolvePartMaterial } from './scene-part-material.js';
@@ -39,7 +39,7 @@ import { CanonicalPlanModelSchema, parsePlanIntake } from '@ultida/plan-core';
 import { validateGeometry } from '@ultida/geometry-core';
 import { analyzePlanWithProvider, isPlanVisionProviderConfigured } from './plan-analyzer.js';
 import { AURA_TOOLS, listAuraTools, planAuraMessage, createAuraAuditEvent, validateAuraAuditEvent, validateAuraAuditTransition, type AuraAuditEvent } from '@ultida/aura-tools';
-import { createVisualJob, getVisualJob, listProjectRenders, reviewVisualJob } from './visual-jobs.js';
+import { exportSavedRenderPrompt, createVisualJob, getVisualJob, listProjectRenders, reviewVisualJob } from './visual-jobs.js';
 import { createPlanAnalysisJob, dispatchPlanAnalysisJob, getPlanAnalysisJob, processPlanAnalysisJob, processPlanAnalysisJobs } from './plan-jobs.js';
 import { buildDrawingProjection, buildProductionSnapshot, calculateEdgeBandingSummary, exportSceneToDxf, exportPlanDraftToDxf, generateDrawingPackageSvg, generateProductionLabelsSvg, generateProductionNestingSvg, generateProductionWorkbookXlsx, generateDrawingCutlistWorkbookXlsx, generateProjectBOQ, generateWallElevationSvg, generateProjectionPdf, generateProductionDossierPdf, generateSketchUpRubyScript, analyze2DDrawingsToCutlist, DrawingCutlistInputSchema, nestPanels2D, optimizeMultiSheetNesting, generateCncPanelDxf, PdfWriter, type ProductionDossierSpecV1, type DrawingCutlistInput } from '@ultida/drawing-core';
 import { migrateScene } from '@ultida/scene-core';
@@ -60,7 +60,7 @@ import { registerMoodboardRoutes } from './moodboard-routes.js';
 import { registerPipelineRoutes } from './pipeline-routes.js';
 import { validateReferenceImage } from './reference-image-validation.js';
 import { embedNormalizedRenderImage } from './dossier-render-image.js';
-import { isRoomSaveContentIdentical, areDesignInputsIdentical } from './room-save-content.js';
+import { isRoomSaveContentIdentical, areDesignInputsIdentical, updateRoomAtRevision } from './room-save-content.js';
 
 const app = express();
 const port = Number(process.env.PORT || 8800);
@@ -267,7 +267,7 @@ app.get('/api/research/ikea-stock', requireStudioUser, async (request, response)
 });
 
 registerMoodboardRoutes(app, getRequestSupabaseClient);
-registerPipelineRoutes(app, getRequestSupabaseClient);
+registerPipelineRoutes(app, getRequestSupabaseClient, getAuthorizedProjectPersistenceClient);
 
 app.get('/api/catalog/verified-suppliers', (request, response) => {
   const kind = String(request.query.kind ?? 'all');
@@ -464,10 +464,10 @@ app.post('/api/catalog/validate-placement', (request, response) => {
 
 app.post('/api/plan/analyze', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
-  const { projectId, sourceAssetId, fileName, mimeType, idempotencyKey } = request.body ?? {};
+  const { projectId, sourceAssetId, fileName, mimeType } = request.body ?? {};
   if (typeof sourceAssetId !== 'string' || typeof fileName !== 'string' || typeof mimeType !== 'string') return response.status(400).json({ success: false, code: 'INVALID_PLAN_UPLOAD', message: 'A stored sourceAssetId, file name and MIME type are required.' });
-  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff', 'image/avif', 'image/heic', 'image/heif', 'image/svg+xml', 'application/pdf'].includes(mimeType)) return response.status(400).json({ success: false, code: 'UNSUPPORTED_PLAN', message: 'Upload a supported floor-plan image or PDF.' });
-  const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId, fileName, mimeType, idempotencyKey }, authReq.ultidaUser!.id);
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff', 'image/avif', 'image/heic', 'image/heif', 'image/svg+xml', 'application/pdf', 'application/dxf'].includes(mimeType)) return response.status(400).json({ success: false, code: 'UNSUPPORTED_PLAN', message: 'Upload a supported floor-plan image, PDF, or DXF.' });
+  const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId, fileName }, authReq.ultidaUser!.id);
   if (job.status === 'unavailable') return response.status(503).json({ success: false, code: job.code, message: job.reason });
   if (job.status === 'not_found') return response.status(404).json({ success: false, code: 'PLAN_SOURCE_NOT_FOUND', message: job.reason });
   const dispatch = job.status === 'queued' ? await dispatchPlanAnalysisJob(process.env, job.jobId) : null;
@@ -494,16 +494,27 @@ app.post('/api/plan/analyze/:jobId/retry', requireProjectUser, async (request, r
   if (!client) return response.status(503).json({ success: false, code: 'PLAN_JOB_PERSISTENCE_UNAVAILABLE', message: 'Secure job processing is not configured on the server.' });
   const { data: job, error } = await client
     .from('jobs')
-    .select('id,status')
+    .select('id,status,attempts,max_attempts')
     .eq('id', request.params.jobId)
     .eq('project_id', projectId)
     .eq('kind', 'plan-analysis')
     .maybeSingle();
   if (error || !job) return response.status(404).json({ success: false, code: 'PLAN_JOB_NOT_FOUND', message: 'This floor-plan analysis job was not found.' });
-  if (job.status === 'succeeded') return response.status(409).json({ success: false, code: 'PLAN_JOB_ALREADY_COMPLETE', message: 'This floor-plan analysis has already completed.' });
+  if (job.status !== 'queued' && job.status !== 'failed') {
+    return response.status(409).json({ success: false, code: 'PLAN_JOB_RETRY_UNAVAILABLE', message: 'Only queued or failed plan analyses can be retried.' });
+  }
+  if (Number(job.attempts ?? 0) >= Number(job.max_attempts ?? 3)) {
+    return response.status(409).json({ success: false, code: 'PLAN_JOB_RETRY_LIMIT', message: 'This analysis reached its retry limit. Use Guided Trace to continue.' });
+  }
   const queuedAt = new Date().toISOString();
-  const reset = await client.from('jobs').update({ status: 'queued', queued_at: queuedAt, processing_at: null, failed_at: null, error: null, last_error_code: null, locked_at: null, locked_by: null, updated_at: queuedAt }).eq('id', job.id);
-  if (reset.error) return response.status(502).json({ success: false, code: 'PLAN_JOB_RETRY_FAILED', message: reset.error.message });
+  if (job.status === 'failed') {
+    const reset = await client.from('jobs').update({
+      status: 'queued', queued_at: queuedAt, available_at: queuedAt, processing_at: null, failed_at: null,
+      error: null, last_error_code: null, locked_at: null, locked_by: null, lease_token: null,
+      lease_expires_at: null, deadline_at: null, progress_stage: 'queued', updated_at: queuedAt,
+    }).eq('id', job.id).eq('project_id', projectId).eq('status', 'failed').select('id').maybeSingle();
+    if (reset.error || !reset.data) return response.status(409).json({ success: false, code: 'PLAN_JOB_RETRY_FAILED', message: 'The analysis changed before it could be retried.' });
+  }
   const dispatch = await dispatchPlanAnalysisJob(process.env, job.id);
   return response.status(202).json({ success: true, jobId: job.id, requestId: job.id, status: 'queued', queuedAt, dispatch });
 });
@@ -516,13 +527,10 @@ app.post('/api/projects/:projectId/plan-analysis', requireProjectUser, async (re
 app.get('/api/projects/:projectId/plan-analysis/draft', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const client = getRequestSupabaseClient(request);
-  const { data, error } = await client
-    .from('plan_analysis_drafts')
-    .select('*')
-    .eq('project_id', authReq.ultidaUser!.projectId)
-    .order('updated_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  const analysisUuid = typeof request.query.analysisUuid === 'string' ? request.query.analysisUuid : null;
+  const drafts = client.from('plan_analysis_drafts').select('*').eq('project_id', authReq.ultidaUser!.projectId);
+  if (analysisUuid) drafts.eq('analysis_uuid', analysisUuid);
+  const { data, error } = await drafts.order('updated_at', { ascending: false }).limit(1).maybeSingle();
   if (error) return response.status(502).json({ success: false, code: 'PLAN_DRAFT_LOAD_FAILED', message: error.message });
   return response.json({ success: true, draft: data });
 });
@@ -539,7 +547,7 @@ app.put('/api/projects/:projectId/plan-analysis/draft', requireProjectUser, asyn
   const status = body.status ?? legacyDraft.status;
   if (typeof analysisUuid !== 'string') return response.status(400).json({ success: false, code: 'MISSING_ANALYSIS_UUID', message: 'analysisUuid is required.' });
   const client = getRequestSupabaseClient(request);
-  const { error } = await client
+  const { data, error } = await client
     .from('plan_analysis_drafts')
     .update({
       elements: elements as unknown as Record<string, unknown>[],
@@ -550,8 +558,9 @@ app.put('/api/projects/:projectId/plan-analysis/draft', requireProjectUser, asyn
       updated_at: new Date().toISOString(),
     })
     .eq('analysis_uuid', analysisUuid)
-    .eq('project_id', authReq.ultidaUser!.projectId);
+    .eq('project_id', authReq.ultidaUser!.projectId).select('analysis_uuid').maybeSingle();
   if (error) return response.status(502).json({ success: false, code: 'PLAN_DRAFT_UPDATE_FAILED', message: error.message });
+  if (!data) return response.status(404).json({ success: false, code: 'PLAN_DRAFT_NOT_FOUND', message: 'The review draft could not be found for this analysis.' });
   return response.json({ success: true });
 });
 
@@ -678,6 +687,19 @@ app.get('/api/projects/:projectId/scenes/:sceneVersionId/production-snapshot', r
     return response.json({ success: true, cutlist, review, source: { projectId: String(request.params.projectId), sceneVersionId: String(request.params.sceneVersionId) } });
   } catch (err: any) {
     return response.status(err?.status ?? 422).json({ success: false, code: err?.code ?? 'PRODUCTION_SNAPSHOT_FAILED', message: err?.message ?? 'The approved scene could not produce an authoritative manufacturing snapshot.' });
+  }
+});
+
+app.get('/api/projects/:projectId/scenes/:sceneVersionId/production/material-requirements', requireProjectUser, async (request, response) => {
+  try {
+    const snapshot = await readApprovedProductionScene(request);
+    return response.set('Cache-Control', 'private, no-store').json({ success: true, requirements: buildMaterialRequirements(snapshot) });
+  } catch (error) {
+    const detail = error as { status?: number; code?: string; message?: string };
+    return response.status(detail.status ?? 422).json({
+      success: false, code: detail.code ?? 'MATERIAL_REQUIREMENTS_UNAVAILABLE',
+      message: detail.message ?? 'The material requirements could not be calculated.',
+    });
   }
 });
 
@@ -1298,6 +1320,33 @@ app.get('/api/projects/:projectId/renders/:renderId', requireProjectUser, async 
   return response.json({ success: true, result });
 });
 
+app.get('/api/projects/:projectId/render-prompt', requireProjectUser, async (request, response) => {
+  const sceneVersionId = request.query.sceneVersionId;
+  const parsed = VisualProposalRequestSchema.safeParse({
+    projectId: request.params.projectId,
+    sceneVersionId,
+    roomId: request.query.roomId,
+    style: request.query.style || 'Warm contemporary Indian',
+    quality: 'review',
+    structuredPrompt: 'Compile from the saved scene.',
+    cameraId: request.query.cameraId,
+    operation: 'generate',
+    sourceAssets: [`scene:${sceneVersionId}`],
+    referenceAssets: [],
+    masks: [],
+  });
+  if (!parsed.success) {
+    return response.status(400).json({ success: false, message: 'Select a saved scene and room to build a render prompt.' });
+  }
+  try {
+    const result = await exportSavedRenderPrompt(getRequestSupabaseClient(request), parsed.data);
+    return response.set('Cache-Control', 'private, no-store').json({ success: true, ...result });
+  } catch (error) {
+    return response.status(422).json({ success: false,
+      message: error instanceof Error ? error.message : 'The render prompt could not be built.' });
+  }
+});
+
 app.post('/api/projects/:projectId/renders', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const projectId = String(request.params.projectId);
@@ -1305,6 +1354,10 @@ app.post('/api/projects/:projectId/renders', requireProjectUser, async (request,
   const options = typeof request.body?.options === 'object' && request.body.options ? request.body.options as Record<string, unknown> : {};
   if (!sceneVersionId) return response.status(400).json({ success: false, code: 'SCENE_REQUIRED', message: 'sceneVersionId is required.' });
   const operation = ['generate', 'restage', 'material-swap', 'remove-object', 'relight', 'enhance'].includes(String(options.operation)) ? String(options.operation) : 'generate';
+  const previewOnly = options.previewOnly === true;
+  if (previewOnly && operation !== 'generate') return response.status(422).json({
+    success: false, code: 'PREVIEW_REQUIRES_SAVED_DESIGN', message: 'Save the design change first, then create a preview of the saved scene.',
+  });
   const targetModuleId = typeof options.targetModuleId === 'string' ? options.targetModuleId : '';
   const targetComponentId = typeof options.targetComponentId === 'string' ? options.targetComponentId : '';
   const targetMaterialId = typeof options.targetMaterialId === 'string' ? options.targetMaterialId : '';
@@ -1351,7 +1404,7 @@ app.post('/api/projects/:projectId/renders', requireProjectUser, async (request,
     providerPreference: ['cloudflare']
   });
   if (!parsed.success) return response.status(400).json({ success: false, code: 'INVALID_RENDER_REQUEST', message: 'Select a persisted room before requesting a scene render.', issues: parsed.error.issues });
-  const result = await createVisualJob(process.env, gateway, parsed.data, authReq.ultidaUser?.id, getRequestSupabaseClient(request));
+  const result = await createVisualJob(process.env, gateway, parsed.data, authReq.ultidaUser?.id, getRequestSupabaseClient(request), previewOnly);
   const success = result.status === 'succeeded' || result.status === 'queued';
   return response.status(success ? 201 : 422).json({ success, result });
 });
@@ -1373,8 +1426,8 @@ app.post('/api/projects/:projectId/floor-plans', requireProjectUser, (request, r
 app.post('/api/projects/:projectId/floor-plans/initiate', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const projectId = String(request.params.projectId);
-  const { fileName, mimeType, fileSize } = request.body ?? {};
-  if (!fileName || !Number.isFinite(fileSize) || fileSize <= 0) {
+  const { fileName, fileSize } = request.body ?? {};
+  if (typeof fileName !== 'string' || !fileName.trim() || !Number.isFinite(fileSize) || fileSize <= 0) {
     return response.status(400).json({ success: false, code: 'INVALID_INITIATE_PAYLOAD', message: 'projectId and fileName are required.' });
   }
   if (fileSize > 25 * 1024 * 1024) return response.status(413).json({ success: false, code: 'PLAN_TOO_LARGE', message: 'Floor plans must be 25 MB or smaller.' });
@@ -1383,21 +1436,20 @@ app.post('/api/projects/:projectId/floor-plans/initiate', requireProjectUser, as
   // receive from site teams. Every raster source is normalized to a PNG inside
   // the job before it reaches a vision provider, so the provider never has to
   // guess from a browser filename or an exotic camera encoding.
-  const allowedExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.avif', '.heic', '.heif', '.svg', '.pdf'];
   const mimeByExtension: Record<string, string> = {
     '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
     '.gif': 'image/gif', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff',
     '.avif': 'image/avif', '.heic': 'image/heic', '.heif': 'image/heif', '.svg': 'image/svg+xml',
-    '.pdf': 'application/pdf',
+    '.pdf': 'application/pdf', '.dxf': 'application/dxf',
   };
   // File.type is not reliably populated by every browser/Windows file picker.
   // Extension validation remains explicit; normalize the stored MIME from it.
   const normalizedMimeType = mimeByExtension[ext];
-  if (!allowedExts.includes(ext) || !normalizedMimeType) {
+  if (!normalizedMimeType) {
     return response.status(415).json({
       success: false,
       code: 'UNSUPPORTED_FORMAT',
-      message: ext === '.dwg' ? 'DWG requires verified server-side conversion and is not supported yet.' : 'Supported formats: PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, HEIC/HEIF, SVG, and PDF.'
+      message: ext === '.dwg' ? 'DWG requires verified server-side conversion and is not supported yet.' : 'Supported formats: PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, HEIC/HEIF, SVG, PDF, and ASCII DXF.'
     });
   }
   const organizationId = authReq.ultidaUser!.organizationId;
@@ -1426,21 +1478,85 @@ app.post('/api/projects/:projectId/floor-plans/initiate', requireProjectUser, as
   }
 });
 
+app.get('/api/projects/:projectId/floor-plans/resume', requireProjectUser, async (request, response) => {
+  const actor = (request as import('./api-auth.js').AuthenticatedRequest).ultidaUser!;
+  const client = getRequestSupabaseClient(request);
+  const [latest, approved] = await Promise.all([
+    client.from('project_assets').select('id,created_at,mime_type,metadata')
+      .eq('project_id', actor.projectId).eq('organization_id', actor.organizationId)
+      .eq('kind', 'floor_plan').eq('created_by', actor.id).order('created_at', { ascending: false }).limit(1).maybeSingle(),
+    client.from('floor_plan_versions').select('source_asset_id,created_at,approved_at')
+      .eq('project_id', actor.projectId).eq('organization_id', actor.organizationId)
+      .eq('active_version', true).eq('status', 'approved').maybeSingle(),
+  ]);
+  if (latest.error || approved.error) {
+    return response.status(503).json({ success: false, message: 'The project’s saved floor plan could not be loaded.' });
+  }
+  const source = latest.data;
+  const reviewed = approved.data;
+  const reviewedAt = reviewed?.approved_at ?? reviewed?.created_at;
+  if (reviewed?.source_asset_id && (!source || source.id === reviewed.source_asset_id ||
+      (reviewedAt && Date.parse(source.created_at) <= Date.parse(reviewedAt)))) {
+    return response.set('Cache-Control', 'private, no-store').json({
+      success: true, receipt: { assetId: reviewed.source_asset_id, approved: true },
+    });
+  }
+  if (!source) return response.set('Cache-Control', 'private, no-store').json({ success: true, receipt: null });
+  const pageNumber = source.mime_type === 'application/pdf' ? source.metadata?.pageNumber ?? 1 : 1;
+  const { data: jobs, error } = await client.from('jobs').select('id,input')
+    .eq('project_id', actor.projectId).eq('organization_id', actor.organizationId)
+    .eq('kind', 'plan-analysis').contains('input', { sourceAssetId: source.id })
+    .order('created_at', { ascending: false }).limit(8);
+  if (error) return response.status(503).json({ success: false, message: 'The plan source is saved, but its analysis status could not be loaded.' });
+  const job = jobs?.find(row => Number(row.input?.pageNumber ?? 1) === pageNumber);
+  return response.set('Cache-Control', 'private, no-store').json({
+    success: true, receipt: { assetId: source.id, jobId: job?.id },
+  });
+});
+
+app.get('/api/projects/:projectId/floor-plans/:assetId/source', requireProjectUser, async (request, response) => {
+  const actor = (request as import('./api-auth.js').AuthenticatedRequest).ultidaUser!;
+  const client = getServerSupabaseClient();
+  if (!client) return response.status(503).json({ success: false, message: 'Private plan storage is unavailable.' });
+  const asset = await client.from('project_assets').select('storage_path,mime_type,metadata')
+    .eq('id', request.params.assetId).eq('project_id', actor.projectId)
+    .eq('organization_id', actor.organizationId).eq('kind', 'floor_plan').maybeSingle();
+  if (asset.error || !asset.data) return response.status(404).json({ success: false, message: 'This plan source is unavailable.' });
+  const signed = await client.storage.from('project-assets').createSignedUrl(asset.data.storage_path, 300);
+  if (signed.error || !signed.data?.signedUrl) {
+    return response.status(503).json({ success: false, message: 'The saved plan could not be opened.' });
+  }
+  return response.set('Cache-Control', 'private, no-store').json({
+    success: true,
+    url: signed.data.signedUrl,
+    storagePath: asset.data.storage_path,
+    mimeType: asset.data.mime_type,
+    fileName: asset.data.metadata?.originalName ?? 'Floor plan',
+    pageNumber: asset.data.metadata?.pageNumber ?? 1,
+  });
+});
+
 app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const projectId = String(request.params.projectId);
-  const { assetId, storagePath, fileName, mimeType, fileSize, analysisGuides, startAnalysis = true } = request.body ?? {};
+  const { assetId, storagePath, fileName, analysisGuides, pageNumber = 1, startAnalysis = true } = request.body ?? {};
   const requestedAnalysisMode = request.body?.analysisMode ?? 'assisted';
   if (requestedAnalysisMode !== 'assisted' && requestedAnalysisMode !== 'offline') {
     return response.status(400).json({ success: false, code: 'INVALID_ANALYSIS_MODE', message: 'analysisMode must be "assisted" or "offline".' });
+  }
+  if (!Number.isSafeInteger(pageNumber) || pageNumber < 1) {
+    return response.status(400).json({ success: false, code: 'INVALID_PLAN_PAGE', message: 'Choose a valid PDF sheet number.' });
   }
   if (!assetId || !storagePath || !fileName) {
     return response.status(400).json({ success: false, code: 'INVALID_COMPLETE_PAYLOAD', message: 'assetId, storagePath, and fileName are required.' });
   }
   const userId = authReq.ultidaUser!.id;
   const organizationId = authReq.ultidaUser!.organizationId;
-  const requiredPrefix = `${organizationId}/${projectId}/floor-plans/`;
-  if (!String(storagePath).startsWith(requiredPrefix)) return response.status(403).json({ success: false, code: 'INVALID_STORAGE_PATH', message: 'The upload path does not belong to this project.' });
+  const safeName = String(fileName).replace(/[^a-zA-Z0-9._-]/g, '-').replace(/-+/g, '-').slice(-120);
+  const expectedPath = `${organizationId}/${projectId}/floor-plans/${assetId}-${safeName}`;
+  if (storagePath !== expectedPath) {
+    return response.status(403).json({ success: false, code: 'INVALID_STORAGE_PATH', message: 'Use the file identity returned by secure upload initiation.' });
+  }
   // Keep the browser JWT for membership checks above, then use the trusted
   // server client for the private object verification and durable records.
   const client = getServerSupabaseClient();
@@ -1448,11 +1564,14 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
   try {
     const verified = await client.storage.from('project-assets').download(storagePath);
     if (verified.error || !verified.data) return response.status(409).json({ success: false, code: 'UPLOAD_NOT_FOUND', message: verified.error?.message ?? 'The uploaded object could not be verified.' });
+    if (verified.data.size > 25 * 1024 * 1024) {
+      return response.status(413).json({ success: false, code: 'PLAN_TOO_LARGE', message: 'Floor plans must be 25 MB or smaller.' });
+    }
     const mimeByExtension: Record<string, string> = {
       '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
       '.gif': 'image/gif', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff',
       '.avif': 'image/avif', '.heic': 'image/heic', '.heif': 'image/heif', '.svg': 'image/svg+xml',
-      '.pdf': 'application/pdf',
+      '.pdf': 'application/pdf', '.dxf': 'application/dxf',
     };
     const ext = String(fileName).slice(String(fileName).lastIndexOf('.')).toLowerCase();
     const normalizedMimeType = mimeByExtension[ext];
@@ -1464,11 +1583,22 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
       kind: 'floor_plan',
       storage_path: storagePath,
       mime_type: normalizedMimeType,
-      metadata: { originalName: fileName, size: Number(fileSize) || verified.data.size },
+      metadata: { originalName: fileName, size: verified.data.size, pageNumber },
       created_by: userId
     };
-    const asset = await client.from('project_assets').insert(assetPayload).select('id').single();
-    if (asset.error) return response.status(500).json({ success: false, code: 'ASSET_RECORD_FAILED', message: asset.error.message });
+    const inserted = await client.from('project_assets').insert(assetPayload).select('id,metadata').single();
+    const asset = inserted.error?.code === '23505'
+      ? await client.from('project_assets').select('id,metadata').eq('id', assetId)
+        .eq('project_id', projectId).eq('organization_id', organizationId)
+        .eq('storage_path', storagePath).eq('kind', 'floor_plan').eq('mime_type', normalizedMimeType).single()
+      : inserted;
+    if (asset.error || !asset.data) {
+      return response.status(500).json({ success: false, code: 'ASSET_RECORD_FAILED', message: 'The uploaded plan could not be registered.' });
+    }
+    if (inserted.error?.code === '23505' && normalizedMimeType === 'application/pdf'
+      && Number(asset.data.metadata?.pageNumber ?? 1) !== pageNumber) {
+      return response.status(409).json({ success: false, code: 'PLAN_SHEET_CHANGED', message: 'Attach the newly selected sheet before analysing it.' });
+    }
     // Guided Plan Tracer is a first-class recovery path, not a fake AI result.
     // It preserves the immutable source asset and lets the designer produce
     // explicitly provisional geometry when a provider is unavailable.
@@ -1487,12 +1617,20 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
         : [];
     }) : [];
     const safeAnalysisMode = requestedAnalysisMode;
-    const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId: asset.data.id, fileName, mimeType: normalizedMimeType, analysisMode: safeAnalysisMode, analysisGuides: sanitizedGuides, idempotencyKey: `plan:${projectId}:${asset.data.id}` }, userId);
+    const job = await createPlanAnalysisJob(process.env, { projectId, sourceAssetId: asset.data.id, fileName, analysisMode: safeAnalysisMode, analysisGuides: sanitizedGuides }, userId);
     if (job.status === 'failed' || job.status === 'unavailable' || job.status === 'not_found') {
       const reason = 'reason' in job && typeof job.reason === 'string' ? job.reason : 'The file was stored, but analysis could not be queued.';
-      return response.status(503).json({ success: false, code: 'PLAN_JOB_CREATE_FAILED', message: reason, detail: job });
+      return response.status(503).json({
+        success: false, code: 'PLAN_JOB_CREATE_FAILED', message: reason,
+        asset: { id: asset.data.id, storagePath, name: fileName, mimeType: normalizedMimeType },
+        jobId: 'jobId' in job ? job.jobId : undefined,
+      });
     }
-    const dispatch = await dispatchPlanAnalysisJob(process.env, job.jobId);
+    const dispatch = job.status === 'queued'
+      ? await dispatchPlanAnalysisJob(process.env, job.jobId).catch(() => ({
+        dispatched: false, reason: 'The analysis queue could not be reached. Retry from the saved upload.',
+      }))
+      : undefined;
     return response.status(200).json({
       success: true,
       asset: { id: asset.data.id, storagePath, name: fileName, mimeType: normalizedMimeType },
@@ -1510,20 +1648,21 @@ app.post('/api/projects/:projectId/floor-plans/complete', requireProjectUser, as
 app.post('/api/projects/:projectId/references/initiate', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const projectId = String(request.params.projectId);
-  const { fileName, mimeType, fileSize } = request.body ?? {};
+  const { fileName, mimeType, fileSize, purpose } = request.body ?? {};
   if (typeof fileName !== 'string' || !Number.isFinite(fileSize) || fileSize <= 0) {
     return response.status(400).json({ success: false, code: 'INVALID_REFERENCE_INITIATE_PAYLOAD', message: 'A reference file name and size are required.' });
   }
   if (fileSize > 25 * 1024 * 1024) return response.status(413).json({ success: false, code: 'REFERENCE_TOO_LARGE', message: 'Reference images must be 25 MB or smaller.' });
   const ext = fileName.substring(fileName.lastIndexOf('.')).toLowerCase();
-  const allowedExts = ['.png', '.jpg', '.jpeg', '.webp'];
-  const allowedMimes = ['image/png', 'image/jpeg', 'image/webp'];
+  const revision = purpose === 'pipeline_revision';
+  const allowedExts = ['.png', '.jpg', '.jpeg', '.webp', ...(revision ? ['.pdf'] : [])];
+  const allowedMimes = ['image/png', 'image/jpeg', 'image/webp', ...(revision ? ['application/pdf'] : [])];
   if (!allowedExts.includes(ext) || !allowedMimes.includes(mimeType)) {
-    return response.status(415).json({ success: false, code: 'UNSUPPORTED_REFERENCE_FORMAT', message: 'Use a PNG, JPEG, or WebP reference image.' });
+    return response.status(415).json({ success: false, code: 'UNSUPPORTED_REFERENCE_FORMAT', message: revision ? 'Use a PDF, PNG, JPEG, or WebP file.' : 'Use a PNG, JPEG, or WebP reference image.' });
   }
   const assetId = crypto.randomUUID();
   const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/-+/g, '-').slice(-120);
-  const storagePath = `${authReq.ultidaUser!.organizationId}/${projectId}/references/${assetId}-${safeName}`;
+  const storagePath = `${authReq.ultidaUser!.organizationId}/${projectId}/${revision ? 'revisions' : 'references'}/${assetId}-${safeName}`;
   try {
     const storageClient = getServerSupabaseClient();
     if (!storageClient) return response.status(503).json({ success: false, code: 'STORAGE_SIGNING_UNAVAILABLE', message: 'Secure file storage is not configured on the server yet.' });
@@ -1538,12 +1677,13 @@ app.post('/api/projects/:projectId/references/initiate', requireProjectUser, asy
 app.post('/api/projects/:projectId/references/complete', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const projectId = String(request.params.projectId);
-  const { assetId, storagePath, fileName, mimeType, fileSize, title, tags, notes } = request.body ?? {};
+  const { assetId, storagePath, fileName, mimeType, fileSize, title, tags, notes, purpose } = request.body ?? {};
   if (![assetId, storagePath, fileName].every((value) => typeof value === 'string' && value.length)) {
     return response.status(400).json({ success: false, code: 'INVALID_REFERENCE_COMPLETE_PAYLOAD', message: 'assetId, storagePath, and fileName are required.' });
   }
   const organizationId = authReq.ultidaUser!.organizationId;
-  const requiredPrefix = `${organizationId}/${projectId}/references/`;
+  const revision = purpose === 'pipeline_revision';
+  const requiredPrefix = `${organizationId}/${projectId}/${revision ? 'revisions' : 'references'}/`;
   const safeReferenceName = fileName.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/-+/g, '-').slice(-120);
   const expectedReferencePath = `${requiredPrefix}${assetId}-${safeReferenceName}`;
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(assetId) || storagePath !== expectedReferencePath) return response.status(403).json({ success: false, code: 'INVALID_STORAGE_PATH', message: 'Use the exact asset identity and path returned by reference upload initiation.' });
@@ -1554,6 +1694,24 @@ app.post('/api/projects/:projectId/references/complete', requireProjectUser, asy
     if (downloaded.error || !downloaded.data) return response.status(409).json({ success: false, code: 'UPLOAD_NOT_FOUND', message: downloaded.error?.message ?? 'The uploaded reference could not be verified.' });
     if (downloaded.data.size > 25 * 1024 * 1024) return response.status(413).json({ success: false, code: 'REFERENCE_TOO_LARGE' });
     const referenceBytes = Buffer.from(await downloaded.data.arrayBuffer());
+    if (revision) {
+      try {
+        if (mimeType === 'application/pdf') {
+          if (!fileName.toLowerCase().endsWith('.pdf') || referenceBytes.length !== fileSize || !(await PDFDocument.load(referenceBytes)).getPageCount()) throw new Error('Invalid PDF');
+        } else {
+          await validateReferenceImage(referenceBytes, mimeType, fileSize);
+        }
+      } catch {
+        return response.status(422).json({ success: false, message: 'The file must match its declared format and size.' });
+      }
+      const saved = await client.from('project_assets').insert({
+        id: assetId, organization_id: organizationId, project_id: projectId, kind: 'studio_revision',
+        storage_path: storagePath, mime_type: mimeType, created_by: authReq.ultidaUser!.id,
+        metadata: { originalName: fileName, size: fileSize, sha256: createHash('sha256').update(referenceBytes).digest('hex') },
+      }).select('id').single();
+      if (saved.error) return response.status(500).json({ success: false, message: 'The revision file could not be registered.' });
+      return response.status(201).json({ success: true, assetId: saved.data.id });
+    }
     let verifiedImage;
     try { verifiedImage = await validateReferenceImage(referenceBytes, mimeType, fileSize); }
     catch { return response.status(422).json({ success: false, code: 'INVALID_REFERENCE_IMAGE', message: 'The uploaded bytes must match a single PNG, JPEG or WebP image and the declared file size.' }); }
@@ -1663,19 +1821,73 @@ app.post('/api/projects/:projectId/aura/chat', requireProjectUser, async (reques
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
   const message = typeof request.body?.message === 'string' ? request.body.message.trim().slice(0, 1200) : '';
   if (!message) return response.status(400).json({ success: false, code: 'AURA_MESSAGE_REQUIRED', message: 'Tell AURA what you want to inspect or propose.' });
+  const roomCommand = /^(prepare (?:a )?render|material requirements) for (.+?)\??$/i.exec(message);
+  if (roomCommand) {
+    const projectId = String(request.params.projectId);
+    const client = getRequestSupabaseClient(request);
+    const designs = await client.from('scene_versions').select('id,scene').eq('project_id', projectId)
+      .in('status', ['approved', 'locked']).order('created_at', { ascending: false }).limit(30);
+    if (designs.error) return response.status(503).json({ success: false, message: 'Approved project designs could not be loaded.' });
+    const roomName = roomCommand[2].trim().toLowerCase();
+    const matches = new Map<string, { sceneVersionId: string; roomName: string; roomId: string; scene: SceneV1 }>();
+    for (const row of designs.data ?? []) {
+      const scene = SceneV1Schema.safeParse(row.scene);
+      if (!scene.success) continue;
+      for (const room of scene.data.rooms) {
+        if (room.name.toLowerCase() === roomName || room.id.toLowerCase() === roomName) {
+          if (!matches.has(room.id)) matches.set(room.id, { sceneVersionId: row.id, roomId: room.id, roomName: room.name, scene: scene.data });
+        }
+      }
+    }
+    if (matches.size !== 1) return response.json({
+      success: true, message: matches.size ? 'More than one approved room has that name. Use the exact room ID.'
+        : 'No approved design matches that room. Check the room name and approve its saved 3D design.',
+    });
+    const match = [...matches.values()][0];
+    try {
+      if (roomCommand[1].toLowerCase() === 'material requirements') {
+        if (match.scene.rooms.length !== 1) return response.json({
+          success: true, message: 'This revision contains multiple rooms. Open Production to see the requirements for the full revision.',
+        });
+        const requirements = buildMaterialRequirements(buildProductionSnapshot(match.scene, undefined, IndianModularCatalog));
+        const lines = requirements.sheets.map(stock => `${stock.code} (${stock.kind}, ${stock.thicknessMm} mm): ${stock.nestedSheets} sheets · cabinet IDs ${stock.moduleIds.join(', ')}`);
+        if (requirements.unresolvedFacePanelIds.length) lines.push(`${requirements.unresolvedFacePanelIds.length} panels still need face assignments.`);
+        lines.push(...requirements.warnings);
+        return response.json({ success: true, message: [`${match.roomName} · revision ${match.sceneVersionId.slice(0, 8)} · before purchasing allowance`, ...lines].join('\n') });
+      }
+      const render = await exportSavedRenderPrompt(client, VisualProposalRequestSchema.parse({
+        projectId, roomId: match.roomId, sceneVersionId: match.sceneVersionId,
+        operation: 'generate', style: 'Neutral studio lighting', quality: 'review',
+        structuredPrompt: 'Compile from the saved scene.',
+        sourceAssets: [`scene:${match.sceneVersionId}`], referenceAssets: [], masks: [],
+      }));
+      return response.json({
+        success: true, message: `Ready to save a 3D preview for ${match.roomName} · revision ${match.sceneVersionId.slice(0, 8)}.`,
+        renderDraft: { projectId, sceneVersionId: match.sceneVersionId, roomId: match.roomId, cameraId: render.cameraId },
+        renderPrompt: render.prompt,
+      });
+    } catch (error) {
+      return response.status(422).json({ success: false, message: error instanceof Error ? error.message : 'This room could not be prepared.' });
+    }
+  }
   const lowered = message.toLowerCase();
   const plan = planAuraMessage(message);
   const tools = listAuraTools().filter((tool) => tool.capability !== 'not_enabled');
   const matches = tools.filter((tool) => [tool.id, tool.label, tool.description].some((value) => lowered.includes(value.toLowerCase().split(' ')[0])));
   const suggested = matches.length ? matches : tools.filter((tool) => tool.group === (lowered.includes('kitchen') || lowered.includes('wardrobe') || lowered.includes('tv') ? 'scene' : lowered.includes('laminate') || lowered.includes('render') ? 'visual' : 'scene'));
   const memory = await getRequestSupabaseClient(request).from('studio_design_decisions').select('decision_type,decision,subject,created_at').eq('organization_id', authReq.ultidaUser!.organizationId).eq('project_id', String(request.params.projectId)).order('created_at', { ascending: false }).limit(20);
-  const scene = await getRequestSupabaseClient(request).from('scene_versions').select('id,status').eq('project_id', String(request.params.projectId)).in('status', ['approved', 'locked']).order('created_at', { ascending: false }).limit(1).maybeSingle();
+  const scene = await getRequestSupabaseClient(request).from('scene_versions').select('id,scene').eq('project_id', String(request.params.projectId)).in('status', ['approved', 'locked']).order('created_at', { ascending: false }).limit(1).maybeSingle();
   // Never hand the client a next action that the current deployment marks as
   // unavailable. The intent parser may identify a future capability, but the
   // chat response must offer only an enabled recovery path.
   const selected = (plan.tool?.capability === 'preview' ? plan.tool : null) ?? suggested[0] ?? null;
   const sceneVersionId = scene.data?.id ?? null;
-  return response.json({ success: true, message: plan.intent === 'unknown' ? plan.clarification : `I understand this as: ${plan.summary} Nothing will change until you review and approve a proposal.`, plan, tools: suggested.map((tool) => ({ id: tool.id, label: tool.label, mode: tool.mode, requires: tool.requires })), memory: { decisions: memory.error ? [] : (memory.data ?? []), usedForRanking: !memory.error }, next: selected && sceneVersionId ? { method: 'POST', path: `/api/aura/tools/${selected.id}/preview`, body: { projectId: request.params.projectId, sceneVersionId, roomId: 'living', widthMm: selected.id === 'place_modular_kitchen' ? 3000 : 1800, laminate: 'Cubex Neutral Sand' } } : null, safety: { geometryAuthority: 'scene.v1', requiresApproval: true, rollback: true }, recovery: sceneVersionId ? undefined : 'Approve a scene version before asking AURA to prepare a proposal.' });
+  const rooms = scene.data?.scene?.rooms;
+  const roomId = Array.isArray(rooms) && rooms.length === 1 ? rooms[0]?.id : undefined;
+  const next = selected && selected.id !== 'place_modular_kitchen' && sceneVersionId && roomId
+    ? { method: 'POST', path: `/api/aura/tools/${selected.id}/preview`, body: { projectId: request.params.projectId, sceneVersionId, roomId } }
+    : null;
+  return response.json({ success: true, message: plan.intent === 'unknown' ? plan.clarification : `I understand this as: ${plan.summary} Review the proposal before applying changes.`, plan, tools: suggested.map((tool) => ({ id: tool.id, label: tool.label, mode: tool.mode, requires: tool.requires })), memory: { decisions: memory.error ? [] : (memory.data ?? []), usedForRanking: !memory.error }, next, safety: { geometryAuthority: 'scene.v1', requiresApproval: true, rollback: true }, recovery: selected?.id === 'place_modular_kitchen' ? 'Open the measured kitchen workspace and enter the wall run and verified aisle.' : sceneVersionId ? undefined : 'Approve a scene version before asking AURA to prepare a proposal.' });
 });
 
 app.get('/api/studio/calendar', requireStudioUser, async (request, response) => {
@@ -2255,9 +2467,18 @@ app.get('/api/projects/:projectId/module-instances', requireProjectUser, async (
   return response.json({ success: true, modules: data ?? [] });
 });
 
+async function saveRoomModule(actorId: string, row: Record<string, unknown>, neighbours: Array<{ id: string; updated_at: string }>, expectedUpdatedAt: string | null = null) {
+  const client = getServerSupabaseClient();
+  if (!client) return { data: null, error: { code: 'ROOM_MODULE_SAVE_UNAVAILABLE', message: 'Secure room saving is temporarily unavailable.' } };
+  return client.rpc('save_room_module_atomic', {
+    p_actor: actorId, p_module: row, p_expected_updated_at: expectedUpdatedAt,
+    p_expected_neighbours: Object.fromEntries(neighbours.map(module => [module.id, module.updated_at])),
+  });
+}
+
 app.post('/api/projects/:projectId/module-instances', requireProjectUser, async (request, response) => {
   const authReq = request as import('./api-auth.js').AuthenticatedRequest;
-  const { spaceId, layoutId, templateId, category, label, config, position } = request.body ?? {};
+  const { spaceId, layoutId, templateId, category, label, config, position, requiredFurnitureKey, requestId } = request.body ?? {};
   if (typeof spaceId !== 'string' || typeof templateId !== 'string' || typeof category !== 'string' || !config || !position) {
     return response.status(400).json({ success: false, code: 'INVALID_MODULE_INSTANCE', message: 'spaceId, templateId, category, config and an anchored position are required.' });
   }
@@ -2265,6 +2486,21 @@ app.post('/api/projects/:projectId/module-instances', requireProjectUser, async 
     return response.status(422).json({ success: false, code: 'MODULE_DIMENSIONS_INVALID', message: 'Module width, depth, and height must be positive millimetre values.' });
   }
   const client = getRequestSupabaseClient(request);
+  if (requestId !== undefined && (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId))) {
+    return response.status(400).json({ success: false, code: 'INVALID_PLACEMENT_REQUEST_ID', message: 'The placement request ID must be a UUID.' });
+  }
+  const placementFingerprint = createHash('sha256').update(JSON.stringify([spaceId, layoutId, templateId, category, label, config, position, requiredFurnitureKey])).digest('hex');
+  const findRetriedPlacement = () => client.from('module_instances').select('*')
+    .eq('id', requestId).eq('project_id', request.params.projectId).eq('space_id', spaceId)
+    .eq('created_by', authReq.ultidaUser!.id).maybeSingle();
+  if (requestId) {
+    const existing = await findRetriedPlacement();
+    if (existing.error) return response.status(503).json({ success: false, code: 'PLACEMENT_RETRY_LOOKUP_FAILED', message: 'The previous placement could not be checked. Retry in a moment.' });
+    if (existing.data?.validation_json?.placementFingerprint === placementFingerprint) {
+      return response.json({ success: true, module: existing.data, sceneRecompileRequired: true });
+    }
+    if (existing.data) return response.status(409).json({ success: false, code: 'PLACEMENT_REQUEST_REUSED', message: 'The placement request ID is already in use. Start a new placement.' });
+  }
   const space = await client.from('spaces').select('id,space_id,project_id,organization_id,floor_plan_version_id').eq('id', spaceId).eq('project_id', request.params.projectId).single();
   if (space.error || !space.data) return response.status(404).json({ success: false, code: 'SPACE_NOT_FOUND', message: 'The selected room does not belong to this project.' });
   const activePlan = await client.from('floor_plan_versions').select('id,canonical_model').eq('project_id', request.params.projectId).eq('active_version', true).eq('status', 'approved').maybeSingle();
@@ -2276,7 +2512,7 @@ app.post('/api/projects/:projectId/module-instances', requireProjectUser, async 
   if (!resolvedAnchor.ok) return response.status(422).json({ success: false, code: resolvedAnchor.code, message: resolvedAnchor.message });
   const existingOnWall = await client.from('module_instances').select('*').eq('project_id', request.params.projectId).eq('space_id', spaceId).in('status', ['validated', 'approved']);
   if (existingOnWall.error) return response.status(500).json({ success: false, code: 'MODULE_COLLISION_LOOKUP_FAILED', message: existingOnWall.error.message });
-  const clearance = prepareModulePlacement({ id: crypto.randomUUID(), space_id: spaceId, template_id: templateId, category, config_json: config, position_json: resolvedAnchor.anchor }, plan.data, space.data.space_id, existingOnWall.data ?? []);
+  const clearance = prepareModulePlacement({ id: requestId ?? crypto.randomUUID(), space_id: spaceId, template_id: templateId, category, config_json: config, position_json: resolvedAnchor.anchor }, plan.data, space.data.space_id, existingOnWall.data ?? []);
   if (!clearance.ok) return response.status(422).json({ success: false, code: clearance.code, message: clearance.message });
   let resolvedLayoutId = typeof layoutId === 'string' ? layoutId : null;
   if (resolvedLayoutId) {
@@ -2301,13 +2537,20 @@ app.post('/api/projects/:projectId/module-instances', requireProjectUser, async 
     config_json: { ...config, spaceId, floorPlanVersionId: activePlan.data.id },
     position_json: resolvedAnchor.anchor,
     status: 'validated',
-    validation_json: { partCount: clearance.partCount, sceneRecompileRequired: true },
-    created_by: authReq.ultidaUser!.id,
+    validation_json: { partCount: clearance.partCount, sceneRecompileRequired: true, placementFingerprint },
+    requiredFurnitureKey: ['kitchen_base', 'tv_unit', 'wardrobe', 'crockery_unit', 'study_unit', 'pooja_unit', 'bed', 'utility_unit', 'storage_unit'].includes(requiredFurnitureKey)
+      ? requiredFurnitureKey : undefined,
   };
-  const invalidationError = await invalidateModuleOutputs(client, String(request.params.projectId));
-  if (invalidationError) return response.status(503).json({ success: false, code: 'MODULE_OUTPUT_INVALIDATION_FAILED', message: invalidationError });
-  const created = await client.from('module_instances').insert(row).select('*').single();
-  if (created.error) return response.status(500).json({ success: false, code: 'MODULE_INSTANCE_CREATE_FAILED', message: created.error.message });
+  const created = await saveRoomModule(authReq.ultidaUser!.id, row, existingOnWall.data ?? []);
+  if (requestId && ['40001', '23505'].includes(created.error?.code ?? '')) {
+    const retried = await findRetriedPlacement();
+    if (retried.data?.validation_json?.placementFingerprint === placementFingerprint) {
+      return response.json({ success: true, module: retried.data, sceneRecompileRequired: true });
+    }
+  }
+  if (created.error?.code === '42501') return response.status(403).json({ success: false, code: 'ROOM_MODULE_WRITE_DENIED', message: 'Your studio role cannot place furniture in this project.' });
+  if (created.error?.code === '40001') return response.status(409).json({ success: false, code: 'ROOM_DESIGN_CHANGED', message: 'The room changed while you were placing furniture. Review the latest room and try again.' });
+  if (created.error || !created.data) return response.status(503).json({ success: false, code: 'MODULE_INSTANCE_CREATE_FAILED', message: 'The placement could not be saved. Retry in a moment.' });
   return response.status(201).json({ success: true, module: created.data, sceneRecompileRequired: true });
 });
 
@@ -2319,7 +2562,9 @@ app.patch('/api/projects/:projectId/module-instances/:moduleId', requireProjectU
   const current = await client.from('module_instances').select('*').eq('id', request.params.moduleId).eq('project_id', projectId).maybeSingle();
   if (current.error) return response.status(500).json({ success: false, code: 'MODULE_READ_FAILED', message: 'Unable to load the module.' });
   if (!current.data) return response.status(404).json({ success: false, code: 'MODULE_NOT_FOUND', message: 'Module not found in this project.' });
-  if (Date.parse(current.data.updated_at) !== Date.parse(parsed.data.expectedUpdatedAt)) return response.status(409).json({ success: false, code: 'MODULE_EDIT_STALE', message: 'This module changed. Reload it before saving another edit.' });
+  if (current.data.updated_at !== parsed.data.expectedUpdatedAt) return response.status(409).json({
+    success: false, code: 'MODULE_EDIT_STALE', message: 'Another editor saved changes to this unit.', current: current.data,
+  });
   const space = await client.from('spaces').select('id,space_id,floor_plan_version_id').eq('id', current.data.space_id).eq('project_id', projectId).maybeSingle();
   const activePlan = await client.from('floor_plan_versions').select('id,canonical_model').eq('project_id', projectId).eq('active_version', true).eq('status', 'approved').maybeSingle();
   if (space.error || activePlan.error) return response.status(500).json({ success: false, code: 'MODULE_LINEAGE_READ_FAILED', message: 'Unable to verify the current room and plan.' });
@@ -2339,15 +2584,19 @@ app.patch('/api/projects/:projectId/module-instances/:moduleId', requireProjectU
   if (!edit.ok) return response.status(422).json({ success: false, code: edit.code, message: edit.message });
   const actorId = (request as import('./api-auth.js').AuthenticatedRequest).ultidaUser!.id;
   const updatedAt = new Date(Math.max(Date.now(), Date.parse(current.data.updated_at) + 1)).toISOString();
-  const invalidationError = await invalidateModuleOutputs(client, projectId);
-  if (invalidationError) return response.status(503).json({ success: false, code: 'MODULE_OUTPUT_INVALIDATION_FAILED', message: invalidationError });
-  const updated = await client.from('module_instances').update({
+  const updated = await saveRoomModule(actorId, {
+    id: current.data.id, organization_id: current.data.organization_id, project_id: projectId,
+    space_id: current.data.space_id, layout_id: current.data.layout_id,
     config_json: edit.candidate.config_json, position_json: edit.candidate.position_json,
     status: 'validated', updated_at: updatedAt,
     validation_json: { ...current.data.validation_json, lastEdit: { actorId, reason: parsed.data.reason, sourceUpdatedAt: current.data.updated_at, updatedAt, floorPlanVersionId: activePlan.data.id }, partCount: edit.partCount, sceneRecompileRequired: true },
-  }).eq('id', current.data.id).eq('project_id', projectId).eq('updated_at', current.data.updated_at).select('*').maybeSingle();
-  if (updated.error) return response.status(500).json({ success: false, code: 'MODULE_EDIT_FAILED', message: 'The module could not be saved.' });
-  if (!updated.data) return response.status(409).json({ success: false, code: 'MODULE_EDIT_STALE', message: 'Another edit was saved first. Reload the module.' });
+  }, neighbours.data ?? [], current.data.updated_at);
+  if (updated.error?.code === '42501') return response.status(403).json({ success: false, code: 'ROOM_MODULE_WRITE_DENIED', message: 'Your studio role cannot edit saved furniture in this project.' });
+  if (updated.error?.code === '40001') {
+    const latest = await client.from('module_instances').select('*').eq('id', current.data.id).eq('project_id', projectId).maybeSingle();
+    return response.status(409).json({ success: false, code: 'MODULE_EDIT_STALE', message: 'Another editor changed this room.', current: latest.data });
+  }
+  if (updated.error || !updated.data) return response.status(503).json({ success: false, code: 'MODULE_EDIT_FAILED', message: 'The module could not be saved. Retry in a moment.' });
   return response.json({ success: true, module: updated.data, sceneRecompileRequired: true });
 });
 
@@ -3182,11 +3431,12 @@ app.put('/api/projects/:projectId/spaces/:spaceId', requireProjectUser, async (r
   if (isRoomSaveContentIdentical(current.data, nextPayload)) {
     return response.json({ success: true, space: current.data, unchanged: true, invalidated: { layouts: false, scenes: false, artifacts: false } });
   }
-  const updated = await client.from('spaces').update({
+  const updated = await updateRoomAtRevision(client, String(request.params.projectId), String(request.params.spaceId), current.data.updated_at, {
     ...nextPayload,
-    updated_at: new Date().toISOString()
-  }).eq('id', request.params.spaceId).eq('project_id', request.params.projectId).select('*').single();
+    updated_at: new Date(Math.max(Date.now(), Date.parse(current.data.updated_at) + 1)).toISOString()
+  });
   if (updated.error) return response.status(500).json({ success: false, code: 'SPACE_SAVE_FAILED', message: updated.error.message });
+  if (!updated.data) return response.status(409).json({ success: false, code: 'SPACE_EDIT_CONFLICT', message: 'This room changed while saving. Your proposed changes remain a draft; compare the saved room before retrying.' });
   // Requirements and scene setup are layout inputs. A later change must make
   // prior candidates visibly stale instead of letting old furniture continue
   // into a new scene as if nothing changed.

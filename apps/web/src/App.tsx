@@ -518,7 +518,17 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
 
   // Plan state
   const [planFile, setPlanFile] = useState<File | null>(null);
-  const [planAnalysisMode, setPlanAnalysisMode] = useState<'offline' | 'assisted'>('assisted');
+  const [planAnalysisMode, setPlanAnalysisMode] = useState<'offline' | 'assisted'>('offline');
+  const uploadedPlanRef = useRef<{
+    projectId: string;
+    file: File;
+    assetId: string;
+    storagePath: string;
+    mimeType: string;
+  } | null>(null);
+  const [uploadingPlan, setUploadingPlan] = useState(false);
+  const [pdfSheet, setPdfSheet] = useState<number | null>(null);
+  const [pdfSheetCount, setPdfSheetCount] = useState(0);
   const [planPreview, setPlanPreview] = useState<string | null>(null);
   const [sceneApprovalError, setSceneApprovalError] = useState<{ code: string; message: string; issues: string[] } | null>(null);
   const [recompilingScene, setRecompilingScene] = useState(false);
@@ -527,6 +537,8 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
   const [planProposals, setPlanProposals] = useState<any[]>([]);
   const [analysisGuides, setAnalysisGuides] = useState<Array<{ id: string; label: string; x: number; y: number; width: number; height: number }>>([]);
   const [planAnalysisIssues, setPlanAnalysisIssues] = useState<Array<{ code: string; severity: 'warning' | 'critical'; entityId?: string; message: string }>>([]);
+  const [recoveredPlanDraft, setRecoveredPlanDraft] = useState<any>(null);
+  const [analysisDraftId, setAnalysisDraftId] = useState<string | null>(null);
   const [analysisJobId, setAnalysisJobId] = useState<string | null>(null);
   const [analysisRetryAvailable, setAnalysisRetryAvailable] = useState(false);
   const [analysisRefreshNonce, setAnalysisRefreshNonce] = useState(0);
@@ -649,6 +661,8 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
     return () => { cancelled = true; };
   }, [projectId]);
 
+  const planResumeKey = projectId ? `ultida.plan-resume.v1:${projectId}` : null;
+  const planSelection = useRef(0);
   const savePlanDraft = useCallback(async (draft: unknown) => {
     if (!projectId) return;
     setDemoSnapshot(draft);
@@ -661,17 +675,28 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
       }));
       return;
     }
-    if (!supabase) return;
+    if (!supabase || !analysisDraftId) {
+      if (planResumeKey && sourceAssetId && !analysisJobId) {
+        try {
+          const receipt = JSON.parse(sessionStorage.getItem(planResumeKey) ?? 'null');
+          if (receipt?.assetId === sourceAssetId && !receipt.jobId) {
+            sessionStorage.setItem(planResumeKey, JSON.stringify({ ...receipt, manualDraft: draft }));
+          }
+        } catch { /* Browser storage unavailable. */ }
+      }
+      return;
+    }
     const accessToken = await getValidToken();
     if (!accessToken) return;
     const apiBase = getApiBase();
     // Persist the editable review draft produced by the real pipeline.
-    await fetch(`${apiBase}/projects/${projectId}/plan-analysis/draft`, {
+    const response = await fetch(`${apiBase}/projects/${projectId}/plan-analysis/draft`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-      body: JSON.stringify({ draft, analysisId: analysisJobId })
+      body: JSON.stringify({ draft, analysisUuid: analysisDraftId, status: 'draft' })
     }).catch(() => null);
-  }, [projectId, analysisJobId, localDemoMode]);
+    if (!response?.ok) setPlanStatus('Plan edits could not be saved. They remain in the open editor.');
+  }, [projectId, analysisJobId, analysisDraftId, localDemoMode, planResumeKey, sourceAssetId]);
 
   useEffect(() => {
     if (!supabase || !projectId) return;
@@ -689,27 +714,85 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
     return () => { cancelled = true; };
   }, [projectId]);
 
-  // Reload a previously saved plan-analysis draft so the designer can resume review.
   useEffect(() => {
-    if (!supabase || !projectId) return;
-    let cancelled = false;
+    if (!supabase || !projectId || !planResumeKey) return;
+    let active = true;
+    const selection = planSelection.current;
     void (async () => {
-      const accessToken = await getValidToken();
-      if (!accessToken) return;
-      const apiBase = getApiBase();
-      const response = await fetch(`${apiBase}/projects/${projectId}/plan-analysis/draft`, { headers: { Authorization: `Bearer ${accessToken}` } });
-      const payload = await response.json().catch(() => null);
-      if (cancelled || !response.ok || !payload?.draft) return;
-      const d = payload.draft;
-      if (Array.isArray(d.elements) && d.elements.length) {
-        setPlanProposals(d.elements);
-        setPlanAnalysisIssues(Array.isArray(d.issues) ? d.issues.map((i: any) => ({ code: i.id, severity: 'warning', message: i.question })) : []);
-        setPlanAnalysed(true);
-        if (d.analysisId ?? d.analysis_uuid) setAnalysisJobId(d.analysisId ?? d.analysis_uuid);
+      let receipt;
+      try { receipt = JSON.parse(sessionStorage.getItem(planResumeKey) ?? 'null'); } catch { /* Recover from the project. */ }
+      const token = await getValidToken();
+      if (!token) return;
+      const auth = { headers: { Authorization: `Bearer ${token}` } };
+      const base = `${getApiBase()}/projects/${projectId}`;
+      const readSource = (id: string) => fetch(`${base}/floor-plans/${encodeURIComponent(id)}/source`, auth);
+      let response: Response | undefined;
+      if (typeof receipt?.assetId === 'string') {
+        response = await readSource(receipt.assetId);
+        if (response.status === 404) {
+          try { sessionStorage.removeItem(planResumeKey); } catch { /* Use the project receipt. */ }
+          receipt = null;
+          response = undefined;
+        }
       }
-    })();
-    return () => { cancelled = true; };
-  }, [projectId]);
+      if (typeof receipt?.assetId !== 'string') {
+        const resume = await fetch(`${base}/floor-plans/resume`, auth);
+        if (!resume.ok) throw new Error('Could not find the saved plan.');
+        receipt = (await resume.json()).receipt;
+      }
+      if (typeof receipt?.assetId !== 'string') {
+        // Older drafts can predate the asset and job link.
+        const legacy = await fetch(`${base}/plan-analysis/draft`, auth);
+        const draft = legacy.ok ? (await legacy.json()).draft : null;
+        if (!active || selection !== planSelection.current || !Array.isArray(draft?.elements) || !draft.elements.length) return;
+        if (draft.status === 'draft' || draft.scale || draft.issues?.some((issue: any) => typeof issue.question === 'string')) {
+          setRecoveredPlanDraft(draft);
+        } else {
+          setPlanProposals(draft.elements);
+        }
+        setPlanAnalysed(true);
+        setAnalysisDraftId(draft.analysis_uuid ?? null);
+        return;
+      }
+      response ??= await readSource(receipt.assetId);
+      if (!response.ok) throw new Error('Could not open the saved plan.');
+      const stored = await response.json();
+      const download = await fetch(stored.url);
+      if (!download.ok) throw new Error('Could not download the saved plan.');
+      const file = new File([await download.blob()], stored.fileName, { type: stored.mimeType });
+      if (!active || selection !== planSelection.current) return;
+      planSelection.current += 1;
+      uploadedPlanRef.current = {
+        projectId, file, assetId: receipt.assetId, storagePath: stored.storagePath, mimeType: stored.mimeType,
+      };
+      setPlanFile(file);
+      setSourceAssetId(receipt.assetId);
+      setPdfSheet(stored.mimeType === 'application/pdf' ? stored.pageNumber : null);
+      if (!['application/pdf', 'application/dxf'].includes(stored.mimeType)) setPlanPreview(URL.createObjectURL(file));
+      if (receipt.approved) {
+        setPlanStatus('Reopened the approved floor-plan source.');
+        return;
+      }
+      try { sessionStorage.setItem(planResumeKey, JSON.stringify(receipt)); } catch { /* The project still retains the upload. */ }
+      if (typeof receipt.jobId === 'string') {
+        setPlanAnalysed(false);
+        setAnalysisJobId(receipt.jobId);
+        setPlanStatus('Reconnecting to your saved plan analysis…');
+      } else {
+        setAnalysisJobId(null);
+        setAnalysisDraftId(null);
+        setPlanProposals([]);
+        setRecoveredPlanDraft(receipt.manualDraft ? {
+          ...receipt.manualDraft, ceiling_height_mm: receipt.manualDraft.ceilingHeightMm,
+        } : null);
+        setPlanAnalysed(true);
+        setPlanStatus('Reopened the saved source for Guided Trace.');
+      }
+    })().catch(() => {
+      if (active && selection === planSelection.current) setPlanStatus('The saved plan could not reopen. Refresh to retry.');
+    });
+    return () => { active = false; };
+  }, [projectId, planResumeKey]);
 
   // Rehydrate only production-valid records. Older demo records without an
   // immutable source asset must not silently unlock scene creation or rendering.
@@ -726,7 +809,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
       if (plan?.id) {
         setApprovedPlanVersionId(plan.id);
         setPlanApproved(true);
-        if (plan.source_asset_id) setSourceAssetId(plan.source_asset_id);
+        if (plan.source_asset_id && uploadedPlanRef.current?.projectId !== projectId) setSourceAssetId(plan.source_asset_id);
         if (plan.interpretation || plan.canonical_model) {
           setReviewSnapshot(plan.interpretation ?? plan.canonical_model ?? null);
         }
@@ -807,6 +890,20 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
         const payload = await response.json();
         if (stopped) return;
         if (payload.status === 'succeeded' && payload.analysis?.proposals) {
+          const draftId = payload.analysis.analysisUuid;
+          if (draftId && token) {
+            const draftResponse = await fetch(`${apiBase}/projects/${projectId}/plan-analysis/draft?analysisUuid=${encodeURIComponent(draftId)}`, {
+              headers: { Authorization: `Bearer ${token}` },
+            }).catch(() => null);
+            const saved = draftResponse?.ok ? (await draftResponse.json().catch(() => null))?.draft : null;
+            if (stopped) return;
+            if (saved?.status === 'draft' || saved?.scale || saved?.issues?.some((issue: any) => typeof issue.question === 'string')) {
+              setRecoveredPlanDraft(saved);
+            } else {
+              setRecoveredPlanDraft(null);
+            }
+          }
+          setAnalysisDraftId(payload.analysis.analysisUuid ?? null);
           setPlanProposals(payload.analysis.proposals);
           setPlanAnalysisIssues(payload.analysis.topologyIssues ?? []);
           setPlanAnalysed(true);
@@ -819,9 +916,13 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
               : `AI-assisted analysis${provider ? ` (${provider})` : ''} is ready. Local CV/OCR checked the drawing evidence; review every proposal and calibrate before approval.`);
           if (stage === 'brief') navigate(`/projects/${projectId}/plan`);
         } else if (payload.status === 'failed') {
-          setPlanStatus(payload.error?.message ?? 'Provider analysis failed. No geometry was generated.');
-          setAnalysisJobId(null);
-          } else {
+          setPlanStatus(payload.error?.message ?? 'Plan analysis failed. You can retry or trace the saved source.');
+          setAnalysisRetryAvailable(Number(payload.attempts ?? 0) < Number(payload.maxAttempts ?? 3));
+          return;
+        } else if (!response.ok) {
+          setPlanStatus(payload.message ?? 'Analysis status could not be loaded. Reopen the project to resume.');
+          return;
+        } else {
             // `updatedAt` is a server-owned heartbeat. Use it so a live job is
             // never retried simply because the original claim is old.
             const activityAt = payload.updatedAt ?? (payload.status === 'running' ? payload.processingAt : payload.queuedAt);
@@ -896,9 +997,62 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
     return { ...s, status, lockReason: undefined };
   });
 
+  const isPdfPlan = planFile ? floorPlanMimeType(planFile) === 'application/pdf' : false;
+  const isDxfPlan = planFile ? floorPlanMimeType(planFile) === 'application/dxf' : false;
+  useEffect(() => {
+    if (!planFile || !isDxfPlan) return;
+    let active = true;
+    void Promise.all([import('@ultida/drawing-core/browser'), planFile.text()]).then(([{ plotDxfPlan }, source]) => {
+      if (!active) return;
+      const plot = plotDxfPlan(source);
+      setPlanPreview(URL.createObjectURL(new Blob([plot.svg], { type: 'image/svg+xml' })));
+      const exclusions = plot.omittedEntityCount ? ` ${plot.omittedEntityCount} unsupported entities were omitted.` : '';
+      setPlanStatus(`DXF linework ready.${exclusions} Verify scale against a known dimension before approval.`);
+    }).catch(error => {
+      if (active) setPlanStatus(error instanceof Error ? error.message : 'This DXF could not be previewed.');
+    });
+    return () => { active = false; };
+  }, [planFile, isDxfPlan]);
+  useEffect(() => {
+    if (!planFile || !isPdfPlan) return;
+    let active = true;
+    void import('./lib/pdf-plan-preview').then(({ previewPdfPlan }) => previewPdfPlan(planFile, pdfSheet))
+      .then(({ count, image }) => {
+        if (!active) return;
+        setPdfSheetCount(count);
+        if (image) {
+          setPlanPreview(URL.createObjectURL(image));
+          setPlanStatus('Sheet ready. Trace it manually or run analysis.');
+        } else {
+          setPlanStatus('Choose the PDF sheet that contains your floor plan.');
+        }
+      })
+      .catch(() => {
+        if (active) setPlanStatus('This PDF could not be previewed. Check that it opens without a password, or export the sheet as PNG.');
+      });
+    return () => { active = false; };
+  }, [planFile, isPdfPlan, pdfSheet]);
+
+  useEffect(() => () => {
+    if (planPreview?.startsWith('blob:')) URL.revokeObjectURL(planPreview);
+  }, [planPreview]);
+
   function selectPlan(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || uploadingPlan) return;
+    if (file.size === 0 || file.size > 25 * 1024 * 1024) {
+      e.target.value = '';
+      setPlanStatus('Choose a non-empty floor plan up to 25 MB.');
+      return;
+    }
+    planSelection.current += 1;
+    uploadedPlanRef.current = null;
+    if (planResumeKey) {
+      try { sessionStorage.removeItem(planResumeKey); } catch { /* Browser storage unavailable. */ }
+    }
+    e.target.value = '';
+    setPdfSheet(null);
+    setPdfSheetCount(0);
     setPlanFile(file);
     setPlanAnalysed(false);
     setDemoSnapshot(null);
@@ -909,12 +1063,14 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
     setSceneVersionId(null);
     setSceneApproved(false);
     setAnalysisJobId(null);
+    setAnalysisDraftId(null);
+    setRecoveredPlanDraft(null);
     setPlanProposals([]);
     setAnalysisGuides([]);
     setPlanAnalysisIssues([]);
     setPlanStatus(`Attached ${file.name}. Run analysis to process.`);
     const ext = file.name.substring(file.name.lastIndexOf('.')).toLowerCase();
-    if (file.type.startsWith('image/') || ['.png','.jpg','.jpeg','.webp','.gif','.bmp','.tif','.tiff','.avif','.heic','.heif','.svg'].includes(ext)) {
+    if (ext !== '.pdf' && (file.type.startsWith('image/') || ['.png','.jpg','.jpeg','.webp','.gif','.bmp','.tif','.tiff','.avif','.heic','.heif','.svg'].includes(ext))) {
       setPlanPreview(URL.createObjectURL(file));
     } else {
       setPlanPreview(null);
@@ -927,13 +1083,20 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
       '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
       '.gif': 'image/gif', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff',
       '.avif': 'image/avif', '.heic': 'image/heic', '.heif': 'image/heif', '.svg': 'image/svg+xml',
-      '.pdf': 'application/pdf',
+      '.pdf': 'application/pdf', '.dxf': 'application/dxf',
     };
     return byExtension[extension] ?? file.type;
   }
 
   async function analysePlan(startAnalysis = true) {
+    if (uploadingPlan) return;
     if (!planFile) return setPlanStatus('Choose a floor plan first.');
+    if (isPdfPlan && (!planPreview || (pdfSheetCount > 1 && pdfSheet === null))) {
+      return setPlanStatus('Open a PDF sheet before starting review.');
+    }
+    if (isDxfPlan && !planPreview) return setPlanStatus('Open a supported DXF preview before starting review.');
+    const effectiveAnalysisMode = isDxfPlan ? 'offline' : planAnalysisMode;
+
     if (!projectId) return setPlanStatus('Create or open a project before analysing a floor plan.');
     if (localDemoMode) {
       const localAssetId = `local-asset-${projectId}`;
@@ -953,6 +1116,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
     let accessToken: string | null = null;
 
     if (supabase && projectId) {
+      setUploadingPlan(true);
       try {
         // A cached session may contain an expired access token even while the
         // interface still looks signed in. Reuse the server-validated helper
@@ -961,18 +1125,28 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
         accessToken = await getValidToken();
         if (!accessToken) return setPlanStatus('Your session has expired. Sign in again before uploading a floor plan.');
         const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` };
-        const mimeType = floorPlanMimeType(planFile);
-        setPlanStatus('Preparing a secure upload...');
-        const initiated = await fetch(`${apiBase}/projects/${projectId}/floor-plans/initiate`, {
-          method: 'POST', headers: authHeaders,
-          body: JSON.stringify({ fileName: planFile.name, mimeType, fileSize: planFile.size })
-        });
-        const initiation = await initiated.json().catch(() => null);
-        if (!initiated.ok || !initiation?.token || !initiation?.storagePath) return setPlanStatus(initiation?.message ?? `Secure floor-plan upload could not be initiated (HTTP ${initiated.status}).`);
-        setPlanStatus('Uploading original floor plan...');
-        const stored = await supabase.storage.from(initiation.bucket ?? 'project-assets').uploadToSignedUrl(initiation.storagePath, initiation.token, planFile, { contentType: initiation.mimeType ?? mimeType });
-      if (stored.error) return setPlanStatus(`Upload failed: ${stored.error.message}`);
-      setPlanStatus('Verifying upload and registering analysis...');
+        let upload = uploadedPlanRef.current;
+        if (!upload || upload.projectId !== projectId || upload.file !== planFile) {
+          const mimeType = floorPlanMimeType(planFile);
+          setPlanStatus('Preparing a secure upload...');
+          const initiated = await fetch(`${apiBase}/projects/${projectId}/floor-plans/initiate`, {
+            method: 'POST', headers: authHeaders,
+            body: JSON.stringify({ fileName: planFile.name, mimeType, fileSize: planFile.size }),
+          });
+          const initiation = await initiated.json().catch(() => null);
+          if (!initiated.ok || !initiation?.token || !initiation?.storagePath || !initiation?.assetId) {
+            return setPlanStatus(initiation?.message ?? `Secure floor-plan upload could not be initiated (HTTP ${initiated.status}).`);
+          }
+          setPlanStatus('Uploading original floor plan...');
+          const stored = await supabase.storage.from(initiation.bucket ?? 'project-assets').uploadToSignedUrl(
+            initiation.storagePath, initiation.token, planFile, { contentType: initiation.mimeType ?? mimeType },
+          );
+          if (stored.error) return setPlanStatus(`Upload failed: ${stored.error.message}`);
+          upload = { projectId, file: planFile, assetId: initiation.assetId,
+            storagePath: initiation.storagePath, mimeType: initiation.mimeType ?? mimeType };
+          uploadedPlanRef.current = upload;
+        }
+        setPlanStatus('Verifying upload and registering analysis...');
         // Signed uploads can take long enough for a cached JWT to expire.
         // Refresh immediately before server-side verification/job creation.
         accessToken = await getValidToken();
@@ -980,20 +1154,27 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
         const completionHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` };
         const completed = await fetch(`${apiBase}/projects/${projectId}/floor-plans/complete`, {
         method: 'POST', headers: completionHeaders,
-        body: JSON.stringify({ assetId: initiation.assetId, storagePath: initiation.storagePath, fileName: planFile.name, mimeType: initiation.mimeType ?? mimeType, fileSize: planFile.size, analysisGuides, startAnalysis, analysisMode: planAnalysisMode })
+        body: JSON.stringify({ assetId: upload.assetId, storagePath: upload.storagePath, fileName: planFile.name, mimeType: upload.mimeType, fileSize: planFile.size, pageNumber: pdfSheet ?? 1, analysisGuides, startAnalysis, analysisMode: effectiveAnalysisMode })
       });
       const completion = await completed.json().catch(() => null);
        // A 202 is an accepted durable-job response. Older/local API processes
        // can omit the echoed asset object, but the signed-upload initiation
        // already supplied its immutable asset id. Do not strand the designer
        // after a successful 202 just because that optional echo is absent.
-       const registeredAssetId = completion?.asset?.id ?? (completed.status === 202 && completion?.jobId ? initiation.assetId : null);
-       if (!completed.ok || !registeredAssetId) {
-         const prefix = completion?.code ? `[${completion.code}] ` : `HTTP ${completed.status}: `;
-         return setPlanStatus(`${prefix}${completion?.message ?? 'The uploaded floor plan could not be registered.'}`);
-       }
-       uploadedAssetId = registeredAssetId;
-      setSourceAssetId(uploadedAssetId);
+       const registeredAssetId = completion?.asset?.id ?? (completed.status === 202 && completion?.jobId ? upload.assetId : null);
+      if (registeredAssetId) {
+        uploadedAssetId = registeredAssetId;
+        setSourceAssetId(uploadedAssetId);
+        if (planResumeKey) {
+          try {
+            sessionStorage.setItem(planResumeKey, JSON.stringify({ assetId: uploadedAssetId, jobId: completion.jobId }));
+          } catch { /* Browser storage unavailable. */ }
+        }
+      }
+      if (!completed.ok || !registeredAssetId) {
+        const prefix = completion?.code ? `[${completion.code}] ` : `HTTP ${completed.status}: `;
+        return setPlanStatus(`${prefix}${completion?.message ?? 'The uploaded floor plan could not be registered.'}`);
+      }
       if (!startAnalysis) {
         setPlanProposals([]);
         setPlanAnalysisIssues([{ code: 'GUIDED_REVIEW', severity: 'warning', message: 'Guided tracing is active. Manually traced geometry is provisional until verified on site.' }]);
@@ -1008,14 +1189,16 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
        setPlanStatus(completion.status === 'failed'
          ? `Floor plan uploaded, but analysis failed: ${completion.error?.message ?? 'Open the retry action to run it again.'}`
          : completion.dispatch?.dispatched === false
-         ? 'Plan analysis is queued. Cloudflare worker dispatch is not configured yet.'
-         : planAnalysisMode === 'offline'
+         ? 'The source is saved, but the analysis queue could not be reached. You can retry or trace the saved sheet.'
+         : effectiveAnalysisMode === 'offline'
          ? 'Local-only analysis is queued. It runs CV and OCR without a hosted AI provider; every result remains editable for review.'
          : 'AI-assisted analysis is queued. Local CV/OCR supplies the geometry evidence; AI suggestions remain reviewable and do not confirm scale.');
         return;
       } catch (error) {
         const detail = error instanceof Error ? error.message : 'Network request failed.';
-        return setPlanStatus(`Secure floor-plan upload could not be initiated. ${detail}`);
+        return setPlanStatus(`Floor-plan upload or registration could not finish. ${detail}`);
+      } finally {
+        setUploadingPlan(false);
       }
     }
 
@@ -1081,6 +1264,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
         return setPlanStatus(payload?.message ?? 'Analysis could not be re-dispatched. Please try again.');
       }
       setPlanStatus('Analysis re-dispatched to the vision worker…');
+      setAnalysisRefreshNonce(value => value + 1);
     } catch {
       setAnalysisRetryAvailable(true);
       setPlanStatus('Analysis could not be re-dispatched because the service could not be reached.');
@@ -1516,6 +1700,16 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
         } />
         <Route path="plan" element={
           <PlanReviewWorkspace
+            key={`${projectId}:${planSelection.current}:${pdfSheet ?? 0}`}
+            pdfSheetCount={isPdfPlan ? pdfSheetCount : 0}
+            pdfSheet={pdfSheet}
+            onPdfSheetChange={sheet => {
+              setPlanPreview(null);
+              setAnalysisGuides([]);
+              setPdfSheet(sheet);
+            }}
+            awaitingSourcePreview={(isPdfPlan || isDxfPlan) && !planPreview}
+            uploadingSource={uploadingPlan}
             sourceAssetId={sourceAssetId}
             fileName={planFile?.name}
             preview={planPreview}
@@ -1524,6 +1718,7 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
             proposals={planProposals}
             analysisIssues={planAnalysisIssues}
             initialSnapshot={demoSnapshot}
+            recoveredDraft={recoveredPlanDraft}
             layoutConfig={layoutConfig}
             onFile={selectPlan}
             onAnalyze={() => void analysePlan(true)}
@@ -1532,10 +1727,10 @@ function ProjectWorkspace({ sessionEmail, orgName, setSessionEmail, localDemoMod
             analysisRetryAvailable={analysisRetryAvailable}
             onApprove={approvePlan}
             onDownloadDxf={downloadPlanDxf}
-            onSaveDraft={(snapshot) => void savePlanDraft(snapshot)}
+            onSaveDraft={savePlanDraft}
             onAnalysisGuidesChange={setAnalysisGuides}
-            analysisMode={planAnalysisMode}
-            onAnalysisModeChange={setPlanAnalysisMode}
+            analysisMode={isDxfPlan ? 'offline' : planAnalysisMode}
+            onAnalysisModeChange={isDxfPlan ? undefined : setPlanAnalysisMode}
           />
         } />
         <Route path="spaces" element={

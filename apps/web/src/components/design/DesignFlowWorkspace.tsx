@@ -1249,30 +1249,61 @@ export function DesignFlowWorkspace({ stage, focus = 'all', projectId, planAppro
     await handleOneClickCompileAndApprove();
   }
 
-  async function createVisual(operation: 'generate' | 'material-swap' = 'generate', materialName?: string, sceneVersionOverride?: string, sceneIsApproved = sceneApproved, materialTarget?: { materialId: string; semanticSlot: string }) {
+  const promptSceneId = compiledSceneId ?? sceneVersionId;
+  const promptScope = JSON.stringify([projectId, promptSceneId, spaceId, style]);
+  const [renderPrompt, setRenderPrompt] = useState<{ scope: string; text: string } | null>(null);
+  const [promptStatus, setPromptStatus] = useState('');
+  const [promptBusy, setPromptBusy] = useState(false);
+  const visiblePrompt = renderPrompt?.scope === promptScope ? renderPrompt.text : '';
+
+  async function buildRenderPrompt() {
+    if (!projectId || !promptSceneId || !spaceId || promptBusy) return;
+    setPromptBusy(true);
+    setPromptStatus('');
+    try {
+      const query = new URLSearchParams({ sceneVersionId: promptSceneId, roomId: spaceId, style });
+      const response = await fetch(`${apiBase}/projects/${encodeURIComponent(projectId)}/render-prompt?${query}`, {
+        headers: await authenticatedHeaders(),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || typeof data?.prompt !== 'string') {
+        throw new Error(data?.message || 'The render prompt could not be built.');
+      }
+      setRenderPrompt({ scope: promptScope, text: data.prompt });
+    } catch (error) {
+      setPromptStatus(error instanceof Error ? error.message : 'The render prompt could not be built.');
+    } finally {
+      setPromptBusy(false);
+    }
+  }
+
+  async function createVisual(operation: 'generate' | 'material-swap' = 'generate', materialName?: string, sceneVersionOverride?: string, sceneIsApproved = sceneApproved, materialTarget?: { materialId: string; semanticSlot: string }, previewOnly = false, previewRoomId?: string) {
     const renderSceneVersionId = sceneVersionOverride ?? compiledSceneId ?? sceneVersionId;
     if (!renderSceneVersionId && !projectId) { setVisualState('Select a project and load the scene first.'); return; }
     if (!projectId) { setVisualState('Select a project before generating a render.'); return; }
     if (!renderSceneVersionId) { setVisualState('Compile a persisted scene before requesting a render.'); return; }
     if (!sceneIsApproved) { setVisualState('Approve the linked scene before requesting a render.'); return; }
-    setVisualBusy(true); setVisualRecoveryUrl(null); setVisualState(operation === 'material-swap' ? 'Saving the selected laminate and preparing its scene-locked preview...' : 'Validating scene and visual providers...');
+    if (visualBusy || (!previewOnly && !window.confirm('Generate an AI render from this saved scene? This can use render credits.'))) return;
+    setVisualBusy(true); setVisualRecoveryUrl(null); setVisualState(previewOnly ? 'Creating a preview from the saved 3D scene…' : 'Validating scene and visual providers…');
     try {
-      const readinessResponse = await fetch(`${apiBase}/projects/${projectId}/render-readiness`, { headers: await authenticatedHeaders() }).catch(() => null);
-      const readiness = readinessResponse ? await readinessResponse.json().catch(() => null) : null;
-      if (!readinessResponse?.ok || !readiness?.realImageProvider?.ready) {
-        setVisualBusy(false);
-        setVisualState(readiness?.realImageProvider?.message ?? 'The real image provider is unavailable. Check the Cloudflare Workers AI connection and try again.');
-        return;
+      if (!previewOnly) {
+        const response = await fetch(`${apiBase}/projects/${projectId}/render-readiness`, { headers: await authenticatedHeaders() }).catch(() => null);
+        const readiness = await response?.json().catch(() => null);
+        if (!response?.ok || !readiness?.realImageProvider?.ready) {
+          setVisualBusy(false);
+          setVisualState(readiness?.realImageProvider?.message ?? 'The AI render service is unavailable. You can still save a scene preview.');
+          return;
+        }
       }
       let renderStyle = materialName ? `${style}; apply ${materialName} only to the selected shutter/material region` : style;
       // A normal room render follows the room selected in Visual Studio. A
       // material swap is intentionally narrower and follows the selected
       // module, because its source mask is bound to that module in scene.v1.
-      const renderRoomId = operation === 'material-swap' ? selectedModule?.roomId ?? null : spaceId ?? null;
+      const renderRoomId = previewRoomId ?? (operation === 'material-swap' ? selectedModule?.roomId : spaceId);
       if (!renderRoomId) { setVisualBusy(false); setVisualState('Select a persisted room before generating a render.'); return; }
       if (operation === 'material-swap' && !selectedModule) { setVisualBusy(false); setVisualState('Select the exact module whose material should change before creating a revision.'); return; }
-      const options = { roomId: renderRoomId, targetModuleId: operation === 'material-swap' ? selectedModule?.id ?? null : null, targetMaterialId: materialTarget?.materialId, targetSemanticSlot: materialTarget?.semanticSlot, style: renderStyle, quality, operation };
-      const idempotencyKey = await renderRequestKey({ sceneVersionId: renderSceneVersionId, ...options });
+      const options = { roomId: renderRoomId, targetModuleId: operation === 'material-swap' ? selectedModule?.id ?? null : null, targetMaterialId: materialTarget?.materialId, targetSemanticSlot: materialTarget?.semanticSlot, style: renderStyle, quality, operation, previewOnly };
+      const idempotencyKey = previewOnly ? undefined : await renderRequestKey({ sceneVersionId: renderSceneVersionId, ...options });
       const response = await fetch(`${apiBase}/projects/${projectId}/renders`, { method: 'POST', headers: await authenticatedHeaders(), body: JSON.stringify({ sceneVersionId: renderSceneVersionId, idempotencyKey, options }) }).catch(() => null);
       const payload = response ? await response.json().catch(() => ({})) : {};
 
@@ -1503,7 +1534,7 @@ export function DesignFlowWorkspace({ stage, focus = 'all', projectId, planAppro
                       setMaterialAssignmentsSaved(true);
                       setVisualState('Material assignment saved. Preview it in the approved scene when ready.');
                     }}
-                    onPreviewCatalogSwap={async ({ materialId, laminate, semanticSlot }) => {
+                    onPreviewCatalogSwap={async ({ materialId }) => {
                       setActiveLaminate(materialId);
                       if (!selectedModule) {
                         setVisualState('Select the exact module before creating a laminate revision.');
@@ -1523,7 +1554,7 @@ export function DesignFlowWorkspace({ stage, focus = 'all', projectId, planAppro
                         setVisualState('The material revision was saved as a draft but could not be approved. Review its scene validation before rendering.');
                         return;
                       }
-                      await createVisual('material-swap', laminate, compiledSceneVersionId, true, { materialId, semanticSlot });
+                      await createVisual('generate', undefined, compiledSceneVersionId, true, undefined, true, selectedModule.roomId);
                     }}
                   />
                 </div>
@@ -1610,10 +1641,32 @@ export function DesignFlowWorkspace({ stage, focus = 'all', projectId, planAppro
                     <option value="final">Final</option>
                   </select>
                 </label>
-                  <Button onClick={() => void createVisual()} disabled={!sceneApproved || !spaceId || visualBusy} title={!sceneApproved ? 'Approve the persisted scene before generating an image' : !spaceId ? 'Select a room above to generate a render' : 'Generate an AI photorealistic render'}>
+                  <Button onClick={() => void createVisual('generate', undefined, undefined, sceneApproved, undefined, true)} disabled={!sceneApproved || !spaceId || visualBusy}>
+                    Save 3D preview
+                  </Button>
+                  <Button variant="outline" onClick={() => void createVisual()} disabled={!sceneApproved || !spaceId || visualBusy} title={!sceneApproved ? 'Approve the persisted scene before generating an image' : !spaceId ? 'Select a room above to generate a render' : 'Generate an AI photorealistic render'}>
                   {visualBusy ? <RefreshCw className="spin" size={16} /> : <Wand2 size={16} />} {visualBusy ? 'Processing...' : '✨ Generate AI Render'}
                 </Button>
               </div>
+              <details className="render-provenance">
+                <summary>Render with another image tool</summary>
+                <p>Build a prompt from this room’s saved geometry, finishes and studio references. Attach the saved view alongside it.</p>
+                <Button variant="outline" onClick={() => void buildRenderPrompt()} disabled={!promptSceneId || !spaceId || promptBusy}>
+                  {promptBusy ? 'Building prompt…' : 'Build render prompt'}
+                </Button>
+                {visiblePrompt && <div>
+                  <textarea aria-label="Render prompt" value={visiblePrompt} readOnly rows={10} style={{ width: '100%' }} />
+                  <Button variant="outline" onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(visiblePrompt);
+                      setPromptStatus('Render prompt copied.');
+                    } catch {
+                      setPromptStatus('Select the prompt text to copy it.');
+                    }
+                  }}>Copy prompt</Button>
+                </div>}
+                {promptStatus && <p role="status">{promptStatus}</p>}
+              </details>
               {latest && (
                 <div className="render-provenance">
                   <small>PROVENANCE</small>

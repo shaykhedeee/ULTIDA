@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
+import { plotDxfPlan } from '@ultida/drawing-core/browser';
 import type { Worker } from 'tesseract.js';
 import { analyzePlanWithProvider, type AnalysisGuideRegion } from './plan-analyzer.js';
 import { reconcilePlan, type CvTraceResult, type VisionSemanticResult } from './plan/reconcile_plan.js';
@@ -16,7 +17,7 @@ import { createLocalOcrWorker, hasLocalOcrAssets } from './local-ocr.js';
 
 const execFileAsync = promisify(execFile);
 type Environment = Record<string, string | undefined>;
-type PlanJobRequest = { projectId: string; sourceAssetId: string; fileName: string; mimeType: string; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[]; idempotencyKey?: string };
+type PlanJobRequest = { projectId: string; sourceAssetId: string; fileName: string; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[] };
 function normalizePlanAnalysisMode(value: unknown): 'offline' | 'assisted' { return value === 'offline' ? 'offline' : 'assisted'; }
 function analysisProvenance(analysisMode: 'offline' | 'assisted', provider: string | undefined) {
   if (analysisMode === 'offline' || provider === 'native-local') {
@@ -469,14 +470,20 @@ async function normalizeRasterForVision(environment: Environment, bytes: Uint8Ar
   }
 }
 
-async function rasterizePdf(bytes: Uint8Array) {
+async function rasterizePdf(bytes: Uint8Array, pageNumber: number) {
   const directory = await mkdtemp(join(tmpdir(), 'ultida-plan-'));
   const inputPath = join(directory, 'source.pdf'); const outputPrefix = join(directory, 'page');
   try {
-    try { return await rasterizePdfPage(bytes); } catch { /* Existing local decoders remain available as fallback. */ }
+    let pdfJsDetail: string;
+    try {
+      return await rasterizePdfPage(bytes, pageNumber);
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'PDF_PAGE_OUT_OF_RANGE') throw error;
+      pdfJsDetail = error instanceof Error ? error.message : String(error);
+    }
     await writeFile(inputPath, bytes);
     try {
-      await execFileAsync(process.env.PDFTOPPM_PATH || 'pdftoppm', ['-f', '1', '-singlefile', '-png', '-r', '180', inputPath, outputPrefix], { windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+      await execFileAsync(process.env.PDFTOPPM_PATH || 'pdftoppm', ['-f', String(pageNumber), '-l', String(pageNumber), '-singlefile', '-png', '-r', '180', inputPath, outputPrefix], { windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
       return await readFile(`${outputPrefix}.png`);
     } catch (popplerError) {
       // Vercel does not guarantee a Poppler binary. Sharp's bundled libvips can
@@ -485,14 +492,14 @@ async function rasterizePdf(bytes: Uint8Array) {
       // normalisation/vision path and prevents a missing OS executable from
       // leaving the designer with an apparently queued analysis.
       try {
-        return await sharp(Buffer.from(bytes), { density: 180, pages: 1, failOn: 'none' })
+        return await sharp(Buffer.from(bytes), { density: 180, page: pageNumber - 1, pages: 1, failOn: 'none' })
           .flatten({ background: '#ffffff' })
           .png({ compressionLevel: 9 })
           .toBuffer();
       } catch (sharpError) {
         const popplerDetail = popplerError instanceof Error ? popplerError.message : String(popplerError);
         const sharpDetail = sharpError instanceof Error ? sharpError.message : String(sharpError);
-        const error = new Error(`PDF_RASTERIZATION_UNAVAILABLE: the first page could not be rendered by Poppler or the built-in image decoder. Install Poppler (pdftoppm) on the API host, set PDFTOPPM_PATH, or upload page one as PNG/JPG. Poppler: ${popplerDetail}. Decoder: ${sharpDetail}`);
+        const error = new Error(`PDF_RASTERIZATION_UNAVAILABLE: sheet ${pageNumber} could not be rendered. Export that sheet as PNG and try again. PDF.js: ${pdfJsDetail}. Poppler: ${popplerDetail}. Decoder: ${sharpDetail}`);
         (error as Error & { code?: string }).code = 'PDF_RASTERIZATION_UNAVAILABLE';
         throw error;
       }
@@ -505,8 +512,19 @@ async function rasterizePdf(bytes: Uint8Array) {
 export async function createPlanAnalysisJob(environment: Environment, request: PlanJobRequest, actorId: string) {
   const client = serverClient(environment);
   if (!client) return { status: 'unavailable' as const, code: 'PLAN_JOB_PERSISTENCE_UNAVAILABLE', reason: 'A server-only Supabase secret key is required for durable plan analysis.' };
-  const idempotencyKey = request.idempotencyKey || `plan:${request.projectId}:${request.sourceAssetId}`;
-  const existing = await client.from('jobs').select('id,status,output,error,request_id,attempts,max_attempts,queued_at,processing_at,completed_at,failed_at,last_error_code').eq('idempotency_key', idempotencyKey).maybeSingle();
+  const [project, asset] = await Promise.all([
+    client.from('projects').select('organization_id').eq('id', request.projectId).single(),
+    client.from('project_assets').select('id,organization_id,storage_path,mime_type,metadata')
+      .eq('id', request.sourceAssetId).eq('project_id', request.projectId).eq('kind', 'floor_plan').single()
+  ]);
+  if (project.error || asset.error || !project.data || asset.data?.organization_id !== project.data.organization_id) {
+    return { status: 'not_found' as const, reason: 'The project or its uploaded floor-plan asset was not found.' };
+  }
+  const storedPage = asset.data.metadata?.pageNumber;
+  const pageNumber = asset.data.mime_type === 'application/pdf' && Number.isSafeInteger(storedPage) && storedPage > 0 ? storedPage : 1;
+  const idempotencyKey = `plan:${request.projectId}:${request.sourceAssetId}${pageNumber > 1 ? `:sheet:${pageNumber}` : ''}`;
+  const existing = await client.from('jobs').select('id,status,output,error,request_id,attempts,max_attempts,queued_at,processing_at,completed_at,failed_at,last_error_code')
+    .eq('project_id', request.projectId).eq('kind', 'plan-analysis').eq('idempotency_key', idempotencyKey).maybeSingle();
   if (existing.data) {
     // A user may correct their brief, guides, or provider configuration after a
     // terminal analysis failure. Preserve the same durable job/source lineage,
@@ -544,11 +562,6 @@ export async function createPlanAnalysisJob(environment: Environment, request: P
     }
     return { status: existing.data.status as 'queued' | 'running' | 'succeeded' | 'failed', jobId: existing.data.id, requestId: existing.data.request_id, attempts: existing.data.attempts, maxAttempts: existing.data.max_attempts, output: existing.data.output, error: existing.data.error };
   }
-  const [project, asset] = await Promise.all([
-    client.from('projects').select('organization_id').eq('id', request.projectId).single(),
-    client.from('project_assets').select('id,storage_path,mime_type').eq('id', request.sourceAssetId).eq('project_id', request.projectId).single()
-  ]);
-  if (project.error || asset.error || !project.data || !asset.data) return { status: 'not_found' as const, reason: 'The project or its uploaded floor-plan asset was not found.' };
   const requestId = crypto.randomUUID();
   const queuedAt = new Date().toISOString();
   // This is an identity marker, not a caller-controlled callback. The Worker
@@ -562,7 +575,7 @@ export async function createPlanAnalysisJob(environment: Environment, request: P
     kind: 'plan-analysis',
     status: 'queued',
     idempotency_key: idempotencyKey,
-    input: { sourceAssetId: request.sourceAssetId, fileName: request.fileName, mimeType: request.mimeType, storagePath: asset.data.storage_path, analysisMode: normalizePlanAnalysisMode(request.analysisMode), analysisGuides: Array.isArray(request.analysisGuides) ? request.analysisGuides.slice(0, 24) : [], callbackBase },
+    input: { sourceAssetId: request.sourceAssetId, pageNumber, fileName: asset.data.metadata?.originalName ?? request.fileName, mimeType: asset.data.mime_type, storagePath: asset.data.storage_path, analysisMode: normalizePlanAnalysisMode(request.analysisMode), analysisGuides: Array.isArray(request.analysisGuides) ? request.analysisGuides.slice(0, 24) : [], callbackBase },
     output: {}, request_id: requestId, queued_at: queuedAt,
     created_by: actorId
   }).select('id').single();
@@ -635,21 +648,23 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
     }, 25_000);
     try {
       await updateProgress('preparing', 'Preparing the uploaded source…');
-      const input = job.input as { sourceAssetId?: string; storagePath?: string; mimeType?: string; fileName?: string; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[] };
+      const input = job.input as { sourceAssetId?: string; storagePath?: string; mimeType?: string; fileName?: string; pageNumber?: number; analysisMode?: 'offline' | 'assisted'; analysisGuides?: AnalysisGuideRegion[] };
       if (!input.storagePath || !input.mimeType || !input.fileName) throw new Error('Plan analysis job has incomplete source metadata.');
       const downloaded = await client.storage.from('project-assets').download(input.storagePath);
       if (downloaded.error || !downloaded.data) throw new Error(downloaded.error?.message ?? 'The uploaded plan asset could not be downloaded.');
       const original = new Uint8Array(await downloaded.data.arrayBuffer());
-      const detectedMimeType = input.mimeType === 'application/pdf' ? null : detectRasterMimeType(original);
+      const cadPlan = input.mimeType === 'application/dxf' ? plotDxfPlan(new TextDecoder().decode(original)) : null;
+      const detectedMimeType = detectRasterMimeType(original);
       const sourceRasterMimeType = detectedMimeType ?? input.mimeType;
-      const rawRaster = input.mimeType === 'application/pdf' ? await rasterizePdf(original) : original;
-      const normalized = await normalizeRasterForVision(environment, rawRaster, input.mimeType === 'application/pdf' ? 'image/png' : sourceRasterMimeType);
+      const converted = cadPlan ? await sharp(Buffer.from(cadPlan.svg)).png().toBuffer()
+        : input.mimeType === 'application/pdf' ? await rasterizePdf(original, input.pageNumber ?? 1) : null;
+      const normalized = await normalizeRasterForVision(environment, converted ?? original, converted ? 'image/png' : sourceRasterMimeType);
       const raster = normalized.bytes;
       const analysisMimeType = normalized.mimeType;
       const briefRes = await client.from('project_briefs').select('brief').eq('project_id', job.project_id).maybeSingle();
       await updateProgress('analysing', 'Reading rooms, walls and openings…');
       const stageStartedAt = Date.now();
-      const analysisMode = normalizePlanAnalysisMode(input.analysisMode);
+      const analysisMode = cadPlan ? 'offline' : normalizePlanAnalysisMode(input.analysisMode);
       const timed = async <T>(name: string, task: Promise<T>) => {
         const startedAt = Date.now();
         const value = await task;
@@ -712,6 +727,12 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
         };
       }
       if (!analysis) throw analysisAttempt.value.error ?? new Error('Local floor-plan analysis could not be created. Retry the image, or trace the visible structure in guided review.');
+      if (cadPlan?.omittedEntityCount) {
+        analysis.topologyIssues = [...(analysis.topologyIssues ?? []), {
+          code: 'DXF_ENTITIES_OMITTED', severity: 'warning',
+          message: `The preview omits ${cadPlan.omittedEntityCount} unsupported entities. Compare with the original before approving the plan.`,
+        }];
+      }
 
       const ocrAttached = attachPositionedOcrToDimensions(
         analysis.proposals as Array<{ kind: string; geometry: Record<string, unknown>; confidence?: number; note?: string; source?: string }>,
@@ -751,6 +772,7 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
         ...analysisProvenance(analysisMode, analysis.provider),
         sourceAssetId: input.sourceAssetId,
         sourceMimeType: input.mimeType,
+        sourcePageNumber: input.mimeType === 'application/pdf' ? input.pageNumber ?? 1 : undefined,
         analysisMimeType,
         normalizedSource: { widthPx: normalized.widthPx, heightPx: normalized.heightPx, maxDimensionPx: normalized.maxDimensionPx },
         ocrEvidence: { status: ocr.value.status, text: ocr.value.text, measurements: ocr.value.measurements },
@@ -773,7 +795,7 @@ async function processClaimedPlanAnalysisJobs(environment: Environment, client: 
         source_mime_type: input.mimeType,
         input_sha256: analysis.source?.checksumSha256 ?? createHash('sha256').update(original).digest('hex'),
         preview_sha256: createHash('sha256').update(raster).digest('hex'),
-        request_payload: { brief: briefRes.data?.brief ?? null, analysisGuides: input.analysisGuides ?? [], analysisMode },
+        request_payload: { brief: briefRes.data?.brief ?? null, analysisGuides: input.analysisGuides ?? [], analysisMode, pageNumber: input.pageNumber ?? 1 },
         deterministic: { cvStatus, cvCandidate: cvTrace.value?.result ?? null, reconciled, ocrEvidence: { status: ocr.value.status, text: ocr.value.text, measurements: ocr.value.measurements } },
         response_validated: analysis,
         latency_ms: Math.max(0, Number(analysisMode === 'offline' ? cvTiming + ocrTiming : primaryRun?.latencyMs ?? 0)),

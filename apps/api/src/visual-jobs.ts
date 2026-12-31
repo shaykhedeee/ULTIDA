@@ -490,7 +490,8 @@ async function storeImage(client: SupabaseClient, context: { organizationId: str
   }
   const artifact = await client.from('artifacts').insert({ organization_id: context.organizationId, project_id: context.projectId, scene_version_id: context.sceneVersionId, job_id: context.jobId ?? null, kind: 'photoreal_render', status: 'ready', storage_path: path, provenance: metadata, created_by: context.actorId ?? null }).select('id').single();
   if (artifact.error) throw new Error(artifact.error.message);
-  const reference = await client.from('reference_library_items').insert({ organization_id: context.organizationId, project_id: context.projectId, asset_id: asset.data.id, title: `AI render ${new Date().toLocaleDateString('en-IN')}`, kind: 'render', tags: ['ai-render', result.provider], source: 'ultida-visual-studio', metadata, created_by: context.actorId ?? null });
+  const preview = result.provider === 'ultida-scene-preview';
+  const reference = await client.from('reference_library_items').insert({ organization_id: context.organizationId, project_id: context.projectId, asset_id: asset.data.id, title: `${preview ? '3D preview' : 'AI render'} ${new Date().toLocaleDateString('en-IN')}`, kind: 'render', tags: [preview ? 'scene-preview' : 'ai-render', result.provider], source: 'ultida-visual-studio', metadata, created_by: context.actorId ?? null });
   if (reference.error) throw new Error(reference.error.message);
   const signed = await client.storage.from('project-assets').createSignedUrl(path, 3600);
   if (signed.error) throw new Error(signed.error.message);
@@ -536,7 +537,97 @@ async function renderReferenceGuidance(
   };
 }
 
-export async function createVisualJob(environment: Record<string, string | undefined>, gateway: Gateway, request: VisualProposalRequest, actorId?: string, clientOverride?: SupabaseClient) {
+async function compileSavedRenderPrompt(
+  client: SupabaseClient,
+  context: Awaited<ReturnType<typeof jobContext>>,
+  request: VisualProposalRequest,
+) {
+  const geometryContract = compileRenderGeometryContract(context.scene, request.roomId);
+  if (!geometryContract.valid) {
+    throw Object.assign(new Error(geometryContract.issues.join(' ')), { code: 'RENDER_GEOMETRY_INCOMPLETE' });
+  }
+  // The conditioning images are rendered from an actual saved scene camera.
+  // The prompt must describe that same camera: a request that says
+  // "24 mm, eye height 1500" while the depth and edge maps were projected
+  // from a different lens teaches the provider to distrust the geometry.
+  const renderCamera = request.cameraId
+    ? context.scene.cameras.find((candidate) => candidate.id === request.cameraId)
+    : context.scene.cameras[0];
+  if (request.cameraId && !context.scene.cameras.some((candidate) => candidate.id === request.cameraId)) {
+    throw Object.assign(new Error('The requested camera is not saved on this scene version. Save the camera before rendering from it.'), { code: 'RENDER_CAMERA_NOT_IN_SCENE' });
+  }
+  const resolvedCamera = renderCamera
+    ? {
+        view: request.camera?.view ?? 'wide-corner' as const,
+        lensMm: renderCamera.lensMm,
+        // Eye height is the camera's own height above the floor, not a
+        // constant, so the horizon in the words matches the horizon in the
+        // conditioning images.
+        eyeHeightMm: Math.min(2400, Math.max(600, Math.round(renderCamera.position.zMm))),
+      }
+    : request.camera;
+  const brief = compileRenderBrief({ scene: context.scene, sceneVersionId: request.sceneVersionId, roomId: request.roomId, style: request.style, quality: request.quality, camera: resolvedCamera });
+  const referenceGuidance = await renderReferenceGuidance(client, context.project.organization_id, context.scene, brief.roomId, brief.style);
+  const materialSwapInstruction = request.operation === 'material-swap'
+    ? `\nMATERIAL REVISION: use the selected module-region guide to localize the ${request.targetSemanticSlot ?? 'selected finish'} of module ${request.targetModuleId}. Apply only the selected persisted material. Preserve the room shell, openings, sill and head heights, skirting, ceiling, camera, module footprint, shutter count, hardware, lighting, and every unaffected finish. This is a visual revision for QA review; the persisted scene material assignment remains the construction authority.`
+    : '';
+  const unitStyles = moduleStyleGuidance(context.scene, brief.roomId);
+  const effectiveDesignIntent = request.designIntent ?? (context.scene as any).designIntent;
+  const intentGuidance = effectiveDesignIntent
+    ? `\nDESIGN INTENT (appearance only; never change geometry): style ${effectiveDesignIntent.style}; palette [${effectiveDesignIntent.palette.join(', ')}]; lighting ${effectiveDesignIntent.lightingMood ?? 'neutral'}; hardware ${effectiveDesignIntent.hardwareStyle ?? 'unspecified'}; surface direction ${effectiveDesignIntent.surfaceDirection ?? 'none'}.`
+    : '';
+  const structuredPrompt = `${brief.positivePrompt}${intentGuidance}${geometryContract.prompt}${referenceGuidance.prompt}${unitStyles.prompt}${materialSwapInstruction}`;
+  const negativePrompt = request.operation === 'material-swap'
+    ? `${brief.negativePrompt}, ${geometryContract.negativePrompt}, changed architecture, moved door, moved window, changed room proportions, changed ceiling, changed camera, changed module layout, changed shutters, changed hardware, changed lighting, change outside selected mask`
+    : `${brief.negativePrompt}, ${geometryContract.negativePrompt}`;
+  return { brief, renderCamera, referenceGuidance, geometryContract, unitStyles, effectiveDesignIntent, structuredPrompt, negativePrompt };
+}
+
+export async function exportSavedRenderPrompt(client: SupabaseClient, request: VisualProposalRequest) {
+  const context = await jobContext(client, request);
+  await assertSceneRevisionActive(client, request.projectId, request.sceneVersionId);
+  const room = context.scene.rooms.find(candidate => candidate.id === request.roomId);
+  const walls = context.scene.walls.filter(wall => room && wall.spaceIds.includes(room.spaceId));
+  const wallIds = new Set(walls.map(wall => wall.id));
+  const scopedScene = {
+    ...context.scene,
+    walls,
+    openings: context.scene.openings.filter(opening => wallIds.has(opening.wallId)),
+  };
+  const { brief, renderCamera, structuredPrompt, negativePrompt, referenceGuidance } =
+    await compileSavedRenderPrompt(client, { ...context, scene: scopedScene }, request);
+  const materialById = new Map(context.scene.materials.map(material => [material.id, material]));
+  const finishes = context.scene.modules.filter(module => module.roomId === brief.roomId).flatMap(module => {
+    const slots = Object.entries(module.materialSlots ?? {}).filter(([, id]) => id);
+    if (!slots.length && module.materialId) slots.push(['finish', module.materialId]);
+    return slots.map(([slot, id]) => {
+      const material = id ? materialById.get(id) : undefined;
+      const finish = material ? `${material.name} (${material.code})` : 'Finish specification unresolved';
+      return `${module.family} ${module.id}, ${slot}: ${finish}.`;
+    });
+  });
+  const partFinishes = context.scene.moduleParts.filter(part => part.roomId === brief.roomId).flatMap(part => {
+    const material = part.materialId ? materialById.get(part.materialId) : undefined;
+    const faces = part.surfaceRecipe ? [
+      `face A ${part.surfaceRecipe.faceA?.code ?? 'bare'}`,
+      `face B ${part.surfaceRecipe.faceB?.code ?? 'bare'}`,
+    ].join(', ') : '';
+    return material || faces
+      ? [`${part.moduleId} / ${part.name}: ${[material ? `${material.name} (${material.code})` : '', faces].filter(Boolean).join(', ')}.`]
+      : [];
+  });
+  const instructions = [
+    'Attach a screenshot from the saved camera as the primary visual reference. Attach the measured drawing for dimensions and any selected moodboard photos as appearance references.',
+    'Follow the saved scene for placement and construction. Present unassigned finishes as undecided. Treat your output as a visualization that must be compared with the saved geometry.',
+    structuredPrompt,
+    ...(finishes.length || partFinishes.length ? ['Saved finish assignments:', ...finishes, ...partFinishes] : []),
+    `Constraints: ${negativePrompt}`,
+  ];
+  return { sceneVersionId: brief.sceneVersionId, roomId: brief.roomId, cameraId: renderCamera?.id ?? null,
+    referenceIds: referenceGuidance.ids, prompt: instructions.join('\n\n') };
+}
+
+export async function createVisualJob(environment: Record<string, string | undefined>, gateway: Gateway, request: VisualProposalRequest, actorId?: string, clientOverride?: SupabaseClient, previewOnly = false) {
   const client = serverClient(environment, clientOverride);
   const jobId = crypto.randomUUID();
   let persistedJobId: string | null = null;
@@ -560,52 +651,17 @@ export async function createVisualJob(environment: Record<string, string | undef
 
   try {
     const context = preflight ?? await jobContext(client, request);
-    const geometryContract = compileRenderGeometryContract(context.scene, request.roomId);
-    if (!geometryContract.valid) {
-      return { status: 'failed' as const, jobId, code: 'RENDER_GEOMETRY_INCOMPLETE', message: geometryContract.issues.join(' '), retryable: false };
-    }
-    // The conditioning images are rendered from an actual saved scene camera.
-    // The prompt must describe that same camera: a request that says
-    // "24 mm, eye height 1500" while the depth and edge maps were projected
-    // from a different lens teaches the provider to distrust the geometry.
-    const renderCamera = request.cameraId
-      ? context.scene.cameras.find((candidate) => candidate.id === request.cameraId)
-      : context.scene.cameras[0];
-    if (request.cameraId && !context.scene.cameras.some((candidate) => candidate.id === request.cameraId)) {
-      return { status: 'failed' as const, jobId, code: 'RENDER_CAMERA_NOT_IN_SCENE', message: 'The requested camera is not saved on this scene version. Save the camera before rendering from it.', retryable: false };
-    }
-    const resolvedCamera = renderCamera
-      ? {
-          view: request.camera?.view ?? 'wide-corner' as const,
-          lensMm: renderCamera.lensMm,
-          // Eye height is the camera's own height above the floor, not a
-          // constant, so the horizon in the words matches the horizon in the
-          // conditioning images.
-          eyeHeightMm: Math.min(2400, Math.max(600, Math.round(renderCamera.position.zMm))),
-        }
-      : request.camera;
-    const brief = compileRenderBrief({ scene: context.scene, sceneVersionId: request.sceneVersionId, roomId: request.roomId, style: request.style, quality: request.quality, camera: resolvedCamera });
-    const referenceGuidance = await renderReferenceGuidance(client, context.project.organization_id, context.scene, brief.roomId, brief.style);
-    const materialSwapInstruction = request.operation === 'material-swap'
-      ? `\nMATERIAL REVISION: use the selected module-region guide to localize the ${request.targetSemanticSlot ?? 'selected finish'} of module ${request.targetModuleId}. Apply only the selected persisted material. Preserve the room shell, openings, sill and head heights, skirting, ceiling, camera, module footprint, shutter count, hardware, lighting, and every unaffected finish. This is a visual revision for QA review; the persisted scene material assignment remains the construction authority.`
-      : '';
-    const unitStyles = moduleStyleGuidance(context.scene, brief.roomId);
-    const effectiveDesignIntent = request.designIntent ?? (context.scene as any).designIntent;
-    const intentGuidance = effectiveDesignIntent
-      ? `\nDESIGN INTENT (appearance only; never change geometry): style ${effectiveDesignIntent.style}; palette [${effectiveDesignIntent.palette.join(', ')}]; lighting ${effectiveDesignIntent.lightingMood ?? 'neutral'}; hardware ${effectiveDesignIntent.hardwareStyle ?? 'unspecified'}; surface direction ${effectiveDesignIntent.surfaceDirection ?? 'none'}.`
-      : '';
-    const structuredPrompt = `${brief.positivePrompt}${intentGuidance}${geometryContract.prompt}${referenceGuidance.prompt}${unitStyles.prompt}${materialSwapInstruction}`;
-    const negativePrompt = request.operation === 'material-swap'
-      ? `${brief.negativePrompt}, ${geometryContract.negativePrompt}, changed architecture, moved door, moved window, changed room proportions, changed ceiling, changed camera, changed module layout, changed shutters, changed hardware, changed lighting, change outside selected mask`
-      : `${brief.negativePrompt}, ${geometryContract.negativePrompt}`;
+    const { brief, renderCamera, referenceGuidance, geometryContract, unitStyles, effectiveDesignIntent, structuredPrompt, negativePrompt } =
+      await compileSavedRenderPrompt(client, context, request);
     const normalizedRequest: VisualProposalRequest = { ...request, designIntent: effectiveDesignIntent, roomId: brief.roomId, camera: brief.camera, cameraId: renderCamera?.id, structuredPrompt, negativePrompt, promptVersion: brief.version };
     const inputFingerprint = renderInputFingerprint({ sceneVersionId: request.sceneVersionId, roomId: brief.roomId, operation: request.operation, targetModuleId: request.targetModuleId, targetComponentId: request.targetComponentId, targetMaterialId: request.targetMaterialId, targetSemanticSlot: request.targetSemanticSlot, style: brief.style, designIntent: effectiveDesignIntent, quality: brief.quality, camera: brief.camera, cameraId: renderCamera?.id, references: referenceGuidance.ids, geometryContract, structuredPrompt, negativePrompt, promptVersion: brief.version });
-    const idempotencyKey = request.idempotencyKey ?? `render:${inputFingerprint}`;
+    const idempotencyKey = previewOnly ? `scene-preview:${inputFingerprint}` : (request.idempotencyKey ?? `render:${inputFingerprint}`);
     
     const job = await client.from('jobs').insert({ organization_id: context.project.organization_id, project_id: request.projectId, kind: 'visual_proposal', status: 'queued', idempotency_key: idempotencyKey, input: { ...normalizedRequest, renderBrief: brief }, output: { reviewStatus: 'pending' }, attempts: 1, created_by: actorId ?? null }).select('id').single();
     if (job.error || !job.data) {
       if (job.error?.code === '23505' || /duplicate|unique/i.test(job.error?.message ?? '')) {
-        const existing = await client.from('jobs').select('id,status,output,error').eq('idempotency_key', idempotencyKey).maybeSingle();
+        const existing = await client.from('jobs').select('id,status,output,error')
+          .eq('project_id', request.projectId).eq('kind', 'visual_proposal').eq('idempotency_key', idempotencyKey).maybeSingle();
         if (existing.data) return { status: existing.data.status === 'succeeded' ? 'succeeded' as const : existing.data.status === 'failed' ? 'failed' as const : 'queued' as const, jobId: existing.data.id, output: existing.data.output, error: existing.data.error, deduplicated: true };
       }
       return { status: 'failed' as const, code: 'JOB_CREATE_FAILED', reason: job.error?.message ?? 'Visual job could not be created.', retryable: true };
@@ -678,7 +734,9 @@ export async function createVisualJob(environment: Record<string, string | undef
       input: { ...providerRequest, renderBrief: brief, technicalArtifacts, referenceIds: referenceGuidance.ids },
       output: { reviewStatus: 'pending', renderQa: deterministicQa, technicalArtifacts, baseHash: baseArtifacts.baseHash, inputFingerprint, referenceIds: referenceGuidance.ids, materialRevision: request.operation === 'material-swap' ? { targetModuleId: request.targetModuleId, targetComponentId: request.targetComponentId, targetMaterialId: request.targetMaterialId, targetSemanticSlot: request.targetSemanticSlot, maskId: selectedObjectMask?.id, materialReference: materialReference ? { id: materialReference.id, name: materialReference.name, kind: materialReference.kind } : null } : null },
     }).eq('id', job.data.id);
-    const result = await gateway.createVisualProposal(providerRequest);
+    const result = previewOnly
+      ? { status: 'succeeded', provider: 'ultida-scene-preview', model: 'deterministic-rgb', operation: request.operation }
+      : await gateway.createVisualProposal(providerRequest);
 
     if (result.status === 'provider_not_configured') {
       await client.from('jobs').update({ status: 'failed', error: result.message }).eq('id', job.data.id);
@@ -691,13 +749,15 @@ export async function createVisualJob(environment: Record<string, string | undef
     }
     
     if (result.status === 'succeeded') {
-      const image = await providerImageBytes(result);
+      const image = previewOnly
+        ? { bytes: dataUriToBytes(baseArtifacts.rgb.url), mimeType: 'image/png' }
+        : await providerImageBytes(result);
       // The deterministic scene is held to strict geometry QA before a
       // provider is called. AI pixels are evaluated against the same measured
       // doors, windows, sill/head, skirting, module and camera evidence, but
       // deviations remain review findings rather than silently discarding a
       // usable visual proposal. Construction output still requires the scene.
-      const renderQa = await evaluateRenderImageQA(context.scene, baseArtifacts, image.bytes, 'moderate');
+      const renderQa = previewOnly ? deterministicQa : await evaluateRenderImageQA(context.scene, baseArtifacts, image.bytes, 'moderate');
       if(request.operation==='material-swap') await addMaskEditQA(renderQa,baseArtifacts,image.bytes,selectedObjectMask?.id);
       const blockingQa = renderQa.issues.filter((issue) => issue.severity === 'blocking');
       if (blockingQa.length) {
@@ -725,6 +785,10 @@ export async function createVisualJob(environment: Record<string, string | undef
     const message = error instanceof Error ? error.message : 'Visual job processing failed.';
     // A persisted job must always reach a terminal state. Without this update a
     // storage or provider exception leaves the browser polling "Rendering..." forever.
+    const validationCode = (error as { code?: string })?.code;
+    if (validationCode === 'RENDER_GEOMETRY_INCOMPLETE' || validationCode === 'RENDER_CAMERA_NOT_IN_SCENE') {
+      return { status: 'failed' as const, jobId, code: validationCode, message: (error as Error).message, retryable: false };
+    }
     if (persistedJobId) {
       await client.from('jobs').update({
         status: 'failed',

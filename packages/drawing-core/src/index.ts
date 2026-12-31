@@ -1,3 +1,4 @@
+export { buildMaterialRequirements } from "./material-requirements.js";
 export { nestLaminateFaces } from './laminate-nesting.js';
 import QRCode from 'qrcode';
 import type { SurfaceRecipe } from './scene-types.js';

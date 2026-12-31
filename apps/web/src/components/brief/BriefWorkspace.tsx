@@ -183,7 +183,7 @@ export function BriefWorkspace({ projectId, initialBrief, fileName, status, onSa
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,application/dxf,.dxf,.tif,.tiff,.heic,.heif"
               onChange={onFile}
               style={{ display: 'none' }}
             />

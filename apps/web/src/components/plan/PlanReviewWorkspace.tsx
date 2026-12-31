@@ -138,6 +138,11 @@ type CanvasTool =
   | 'merge_walls';
 
 type Props = {
+  pdfSheetCount?: number;
+  pdfSheet?: number | null;
+  onPdfSheetChange?: (sheet: number | null) => void;
+  awaitingSourcePreview?: boolean;
+  uploadingSource?: boolean;
   sourceAssetId?: string | null;
   fileName?: string;
   preview: string | null;
@@ -146,6 +151,7 @@ type Props = {
   proposals?: Array<{ id: string; kind: string; confidence: number; status: string; note: string; geometry?: Record<string, any> }>;
   analysisIssues?: Array<{ code: string; severity: 'warning' | 'critical'; entityId?: string; message: string }>;
   initialSnapshot?: any;
+  recoveredDraft?: any;
   layoutConfig?: any;
   onFile: (event: React.ChangeEvent<HTMLInputElement>) => void;
   onAnalyze?: () => void | Promise<void>;
@@ -434,6 +440,11 @@ function cleanAndRectifyPlanGeometry(existingElements: PlanElement[], ceilingH =
 
 // ─── Main Component ───────────────────────────────────────────────
 export function PlanReviewWorkspace({
+  pdfSheetCount = 0,
+  pdfSheet,
+  onPdfSheetChange,
+  awaitingSourcePreview = false,
+  uploadingSource = false,
   sourceAssetId,
   fileName,
   preview,
@@ -442,6 +453,7 @@ export function PlanReviewWorkspace({
   proposals = [],
   analysisIssues = [],
   initialSnapshot,
+  recoveredDraft,
   onFile,
   onAnalyze,
   onStartManualReview,
@@ -558,6 +570,16 @@ export function PlanReviewWorkspace({
 
   useEffect(() => {
     if (!analysed) return;
+    if (Array.isArray(recoveredDraft?.elements)) {
+      setElements(recoveredDraft.elements);
+      setIssues(Array.isArray(recoveredDraft.issues) ? recoveredDraft.issues : []);
+      setScale(recoveredDraft.scale?.mmPerPixel > 0 ? recoveredDraft.scale : null);
+      setCeilingHeightMm(recoveredDraft.ceiling_height_mm ?? null);
+      if (recoveredDraft.geometryMode === 'initial_design' || recoveredDraft.geometryMode === 'final_production') {
+        setGeometryMode(recoveredDraft.geometryMode);
+      }
+      return;
+    }
     // Never ask the designer to resolve the same unusable zero-length wall
     // repeatedly. Those candidates contain no drawable source segment, so they
     // cannot become reliable plan geometry. Keep one transparent quality notice
@@ -646,7 +668,7 @@ export function PlanReviewWorkspace({
       optionB: 'Reject affected proposal',
     })));
     setSelectedId(mapped[0]?.id ?? null);
-  }, [analysed, proposals, analysisIssues]);
+  }, [analysed, proposals, analysisIssues, recoveredDraft]);
 
   const handleAutoFixRoomOverlaps = () => {
     setElements((curr) => {
@@ -793,6 +815,10 @@ export function PlanReviewWorkspace({
     }
 
     const proposedElements: PlanElement[] = [];
+    let roomsWithExistingPlacements = 0;
+    const placements = elements.filter(element => element.kind === 'fixture' && element.status !== 'rejected'
+      && (!element.id.startsWith('prop-') || element.status === 'accepted'));
+
 
     verifiedRooms.forEach((room) => {
       const g = room.geometry;
@@ -808,6 +834,19 @@ export function PlanReviewWorkspace({
       const maxX = Math.max(...poly.map((p) => p.x));
       const minY = Math.min(...poly.map((p) => p.y));
       const maxY = Math.max(...poly.map((p) => p.y));
+      const hasPlacement = placements.some(({ geometry }) => {
+        const points = geometry.polygon ?? (typeof geometry.x === 'number' && typeof geometry.y === 'number'
+          ? [{ x: geometry.x, y: geometry.y }, { x: geometry.x + (geometry.width ?? 0), y: geometry.y + (geometry.height ?? 0) }]
+          : []);
+        return points.length > 0 && Math.min(...points.map(point => point.x)) <= maxX
+          && Math.max(...points.map(point => point.x)) >= minX
+          && Math.min(...points.map(point => point.y)) <= maxY
+          && Math.max(...points.map(point => point.y)) >= minY;
+      });
+      if (hasPlacement) {
+        roomsWithExistingPlacements += 1;
+        return;
+      }
       const w = maxX - minX;
       const h = maxY - minY;
 
@@ -901,12 +940,14 @@ export function PlanReviewWorkspace({
       }
     });
 
-    if (proposedElements.length > 0) {
+    if (proposedElements.length > 0 || roomsWithExistingPlacements > 0) {
       commitElements((prev) => {
-        const existingWithoutOldProps = prev.filter((e) => !e.id.startsWith('prop-'));
+        const existingWithoutOldProps = prev.filter(e => !e.id.startsWith('prop-') || e.status === 'accepted');
         return [...existingWithoutOldProps, ...proposedElements];
       });
-      setContinuationHint(`✨ Mode 3 Propose: Generated ${proposedElements.length} provisional spatial layout proposals.`);
+      setContinuationHint(proposedElements.length
+        ? `Added ${proposedElements.length} layout suggestions. Existing placements were kept.`
+        : 'Kept the existing placements. Review them before planning changes in these rooms.');
     } else {
       setContinuationHint('Mode 3 Propose: Assign room types (Bedroom, Kitchen, Living) to generate tailored spatial layout proposals.');
     }
@@ -1765,8 +1806,17 @@ export function PlanReviewWorkspace({
               <>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', border: '1px solid var(--line)', borderRadius: 7, background: 'var(--surface)', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
                   <Upload size={14} /> Upload Plan File
-                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif" onChange={onFile} style={{ display: 'none' }} />
+                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,application/dxf,.dxf,.tif,.tiff,.heic,.heif" onChange={onFile} disabled={uploadingSource} style={{ display: 'none' }} />
                 </label>
+                {pdfSheetCount > 1 && <label>
+                  PDF sheet
+                  <select value={pdfSheet ?? ''} disabled={uploadingSource || analysisInFlight || Boolean(sourceAssetId)}
+                    onChange={event => onPdfSheetChange?.(event.target.value ? Number(event.target.value) : null)}>
+                    <option value="">Choose a sheet</option>
+                    {Array.from({ length: pdfSheetCount }, (_, index) =>
+                      <option key={index + 1} value={index + 1}>Sheet {index + 1} of {pdfSheetCount}</option>)}
+                  </select>
+                </label>}
                 {onAnalysisModeChange && <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--text-secondary)' }}>
                   Analysis
                   <select aria-label="Floor plan analysis mode" value={analysisMode} onChange={(event) => onAnalysisModeChange(event.target.value === 'assisted' ? 'assisted' : 'offline')} style={{ minHeight: 32, border: '1px solid var(--line)', borderRadius: 7, background: 'var(--surface)', color: 'var(--text-primary)', padding: '4px 8px' }}>
@@ -1777,7 +1827,7 @@ export function PlanReviewWorkspace({
                 <button
                   type="button"
                   onClick={handleAiAutoExtractAll}
-                  disabled={!fileName || analysisInFlight}
+                  disabled={!fileName || analysisInFlight || awaitingSourcePreview || uploadingSource}
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -1821,7 +1871,7 @@ export function PlanReviewWorkspace({
                   <button
                     type="button"
                     onClick={onStartManualReview}
-                    disabled={!fileName || analysisInFlight}
+                    disabled={!fileName || analysisInFlight || awaitingSourcePreview || uploadingSource}
                     title="Store this plan and continue with calibrated manual tracing. This does not claim AI-verified geometry."
                     style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 14px', background: '#fff', color: 'var(--brown-mid)', border: '1px solid var(--line)', borderRadius: 7, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
                   >
@@ -2525,11 +2575,11 @@ export function PlanReviewWorkspace({
                 <div className="canvas-empty-card">
                   <div className="canvas-empty-badge">Phase 2 • Architectural Blueprint Canvas</div>
                   <h3>Floor Plan Intelligence & Verification</h3>
-                  <p>Upload your architectural PDF, PNG or CAD plan to auto-extract rooms and walls, or load a calibrated demo residential blueprint to explore immediately.</p>
+                  <p>Use a dimensioned PDF for builder plans, an ASCII DXF with drawing units for CAD linework, or a clear PNG or JPEG for scans. Choose the correct PDF sheet before tracing.</p>
                   <div className="canvas-empty-actions">
                     <label className="canvas-upload-btn">
                       <Upload size={15} /> Upload Floor Plan File
-                      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,.tif,.tiff,.heic,.heif" onChange={onFile} style={{ display: 'none' }} />
+                      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff,image/avif,image/heic,image/heif,image/svg+xml,application/pdf,application/dxf,.dxf,.tif,.tiff,.heic,.heif" onChange={onFile} disabled={uploadingSource} style={{ display: 'none' }} />
                     </label>
                     <button type="button" className="canvas-demo-btn" onClick={loadDemoFloorPlan}>
                       <Sparkles size={15} style={{ color: 'var(--gold)' }} /> Load Demo 2BHK Plan

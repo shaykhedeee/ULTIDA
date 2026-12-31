@@ -5,3 +5,4 @@ export { generateArchitecturalShopSheetSvg, generateArchitecturalShopSheetSvg as
 export * from './drawing-cutlist-analyzer.js';
 export * from './laminate-aware-nesting.js';
 export * from './beam-saw-exporters.js';
+export { plotDxfPlan } from './dxf-plan.js';
