@@ -1478,6 +1478,42 @@ app.post('/api/projects/:projectId/floor-plans/initiate', requireProjectUser, as
   }
 });
 
+app.get('/api/projects/:projectId/floor-plans/resume', requireProjectUser, async (request, response) => {
+  const actor = (request as import('./api-auth.js').AuthenticatedRequest).ultidaUser!;
+  const client = getRequestSupabaseClient(request);
+  const [latest, approved] = await Promise.all([
+    client.from('project_assets').select('id,created_at,mime_type,metadata')
+      .eq('project_id', actor.projectId).eq('organization_id', actor.organizationId)
+      .eq('kind', 'floor_plan').eq('created_by', actor.id).order('created_at', { ascending: false }).limit(1).maybeSingle(),
+    client.from('floor_plan_versions').select('source_asset_id,created_at,approved_at')
+      .eq('project_id', actor.projectId).eq('organization_id', actor.organizationId)
+      .eq('active_version', true).eq('status', 'approved').maybeSingle(),
+  ]);
+  if (latest.error || approved.error) {
+    return response.status(503).json({ success: false, message: 'The project’s saved floor plan could not be loaded.' });
+  }
+  const source = latest.data;
+  const reviewed = approved.data;
+  const reviewedAt = reviewed?.approved_at ?? reviewed?.created_at;
+  if (reviewed?.source_asset_id && (!source || source.id === reviewed.source_asset_id ||
+      (reviewedAt && Date.parse(source.created_at) <= Date.parse(reviewedAt)))) {
+    return response.set('Cache-Control', 'private, no-store').json({
+      success: true, receipt: { assetId: reviewed.source_asset_id, approved: true },
+    });
+  }
+  if (!source) return response.set('Cache-Control', 'private, no-store').json({ success: true, receipt: null });
+  const pageNumber = source.mime_type === 'application/pdf' ? source.metadata?.pageNumber ?? 1 : 1;
+  const { data: jobs, error } = await client.from('jobs').select('id,input')
+    .eq('project_id', actor.projectId).eq('organization_id', actor.organizationId)
+    .eq('kind', 'plan-analysis').contains('input', { sourceAssetId: source.id })
+    .order('created_at', { ascending: false }).limit(8);
+  if (error) return response.status(503).json({ success: false, message: 'The plan source is saved, but its analysis status could not be loaded.' });
+  const job = jobs?.find(row => Number(row.input?.pageNumber ?? 1) === pageNumber);
+  return response.set('Cache-Control', 'private, no-store').json({
+    success: true, receipt: { assetId: source.id, jobId: job?.id },
+  });
+});
+
 app.get('/api/projects/:projectId/floor-plans/:assetId/source', requireProjectUser, async (request, response) => {
   const actor = (request as import('./api-auth.js').AuthenticatedRequest).ultidaUser!;
   const client = getServerSupabaseClient();
